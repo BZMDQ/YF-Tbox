@@ -79,19 +79,49 @@ def main() -> None:
                 app._show_page('ota')
                 assert 'App' not in app.browse_button.cget('text')
                 assert not hasattr(app, '_upload_app')
-                # 检查无线烧录页内的实际控件，切换模式不会打开单独页面。
+                # 通过实际选档控件验证自动识别，不发起任何烧录或网络请求。
                 app._show_page('w78')
                 assert 'd133_usb' not in app.nav_buttons and 'd133_usb' not in app.page_builders
+                assert not any(hasattr(app, name) for name in (
+                    'wireless_hex_choice', 'wireless_d133_choice', 'w78_target_selector'))
+                assert app.wireless_firmware is None
+                assert app.wireless_start_button.cget('state') == 'disabled'
                 assert app.wireless_mode_var.get() == gui.WIRELESS_HEX_MODE
                 assert app.wireless_hex_card.winfo_manager() == 'grid'
                 assert not app.wireless_d133_card.winfo_manager()
+                w78_file = Path(directory) / 'W78 示例.hex'
+                w78_file.write_bytes(b':02000400414277\n:00000001FF\n')
+                ask_file = gui.filedialog.askopenfilename
+                try:
+                    gui.filedialog.askopenfilename = lambda **_options: str(w78_file)
+                    app.wireless_browse_button.invoke()
+                finally:
+                    gui.filedialog.askopenfilename = ask_file
+                assert app.wireless_firmware.kind == 'w78' and app.wireless_firmware.verify_target
+                assert app.wireless_file_name_var.get() == w78_file.name
+                assert app.wireless_target_label_var.get() == 'W78E516DDG'
+                assert app.wireless_start_button.cget('state') == 'normal'
+                pic24_file = Path(directory) / 'PIC24 示例.hex'
+                pic24_file.write_bytes(
+                    b':0400000010220000CA\n:020000040005F5\n:0657F800FF7F0000FF7FAF\n:00000001FF\n')
+                assert app._set_wireless_file(pic24_file)
+                assert app.wireless_firmware.kind == 'pic24'
+                assert app.wireless_target_label_var.get() == 'PIC24FJ256DA210'
+                assert app.wireless_start_button.cget('text') == '开始烧录'
                 hex_targets = app.wireless_targets['hex']
                 for address in ('192.0.2.10', '192.0.2.11', '192.0.2.11'):
                     app.w78_host_var.set(address)
                     hex_targets.add_button.invoke()
                 assert hex_targets.hosts == ['192.0.2.10', '192.0.2.11']
                 assert list(hex_targets.rows) == hex_targets.hosts
-                app.wireless_d133_choice.invoke()
+                from hashlib import sha256
+                profile = (b'D133-HWCFG/3\nD133CBS\nD133CBV-QFN88-V1-2\nWJ101E5TAAUMNG10#\nCS001\n'
+                           b'ILI9881C-04T00GA MIPI-4L\nILI9881C\nGT9271\n800,1280\n')
+                d133_file = Path(directory) / '屏幕示例.d133cfg'
+                d133_file.write_bytes(profile + sha256(profile).digest())
+                assert app._set_wireless_file(d133_file)
+                assert app.wireless_firmware.kind == 'd133cfg'
+                assert app.wireless_start_button.cget('text') == '登记配置'
                 assert app.active_page_key == 'w78' and app.wireless_mode_var.get() == gui.WIRELESS_D133_MODE
                 assert app.wireless_d133_card.winfo_manager() == 'grid'
                 assert not app.wireless_hex_card.winfo_manager()
@@ -106,10 +136,16 @@ def main() -> None:
                 assert list(usb_targets.rows) == ['192.0.2.20']
                 usb_targets.rows['192.0.2.20'][2].invoke()
                 assert not usb_targets.hosts and not usb_targets.rows
-                app.wireless_hex_choice.invoke()
+                invalid = Path(directory) / '损坏.hex'
+                invalid.write_bytes(b'not a HEX file')
+                assert not app._set_wireless_file(invalid)
+                assert app.wireless_firmware is None
+                assert app.wireless_start_button.cget('state') == 'disabled'
+                assert app.wireless_target_label_var.get() == '无法识别'
                 assert app.wireless_mode_var.get() == gui.WIRELESS_HEX_MODE
                 assert app.wireless_hex_card.winfo_manager() == 'grid'
                 assert not app.wireless_d133_card.winfo_manager()
+                assert list(hex_targets.rows) == hex_targets.hosts == ['192.0.2.10', '192.0.2.11']
                 # BOOT检查只创建入口和做本地/权限判定，不调用任何网络函数。
                 import boot_update_client
                 app._show_page('boot')
@@ -166,6 +202,7 @@ def main() -> None:
                                               'unified_system_ota_only': True,
                                               'listen_ui_checked': True,
                                               'wireless_modes_checked': True,
+                                              'wireless_file_autodetection_checked': True,
                                               'boot_entry_checked': True,
                                               'boot_key_required': True,
                                               'boot_d133_isolation_checked': True,

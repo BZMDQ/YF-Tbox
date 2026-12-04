@@ -1,62 +1,92 @@
-"""验证无线烧录的页内路由和共用停止按钮，不创建 GUI 或连接设备。"""
+"""验证文件驱动的无线烧录路由和共用停止按钮，不连接设备。"""
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import local_tcp_gui as gui
+from test_d133_proxy import cpio
 
 
 class WirelessPageTests(unittest.TestCase):
-    def test_wireless_navigation_switches_between_cards_on_the_same_page(self):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name)
         app = gui.LocalTcpApp.__new__(gui.LocalTcpApp)
+        self.app = app
         app.root = Mock()
         app.is_running = False
-        app.pages = {'home': Mock()}
-        app.page_builders = {'w78': app._build_w78_page}
-        app.active_page_key = 'home'
-        app.page_title_var = Mock()
-        app.nav_buttons = {name: Mock() for name in app.pages}
-        app.nav_buttons['w78'] = Mock()
-        app._cancel_scroll_animation = Mock()
-        app._register_action = Mock(side_effect=lambda widget: widget)
-        app._font = Mock()
-        page, selector_card, hex_card, d133_card, mode_var = (Mock() for _ in range(5))
-        mode_var.get.return_value = gui.WIRELESS_HEX_MODE
+        app.wireless_firmware = None
+        app.base_dir = self.folder
+        app.w78_chunk_size = 32768
+        for name in ('wireless_mode_var', 'wireless_file_name_var', 'wireless_file_detail_var',
+                     'wireless_target_label_var', 'w78_progress', 'w78_percent_var',
+                     'w78_progress_text_var', 'w78_stage_labels', 'd133_proxy_status_var',
+                     'wireless_start_button', 'wireless_browse_button', '_paint_wireless_stages',
+                     '_append_log', '_show_wireless_mode'):
+            setattr(app, name, Mock())
 
-        def add_page(key):
-            app.pages[key] = page
-            return page
+    def write(self, name, data):
+        path = self.folder / name
+        path.write_bytes(data)
+        return path
 
-        app._page = Mock(side_effect=add_page)
-        app._page_card = Mock(return_value=selector_card)
-        app._build_wireless_hex_card = Mock(return_value=hex_card)
-        with patch.object(gui.tk, 'StringVar', return_value=mode_var) as create_mode_var, \
-                patch.object(gui.ctk, 'CTkRadioButton') as create_choice, \
-                patch.object(gui.d133_proxy_ui, 'build_card', return_value=d133_card) as build_d133:
-            app._show_page('w78')
+    def test_common_file_picker_autodetects_and_invalid_input_clears_previous_job(self):
+        app = self.app
+        app._refresh_wireless_controls()
+        self.assertEqual(app.wireless_start_button.configure.call_args.kwargs['state'], gui.tk.DISABLED)
+        filename = self.write('显示示例.hex', b':02000400414277\n:00000001FF\n')
+        with patch.object(gui.filedialog, 'askopenfilename', return_value=str(filename)) as browse:
+            app._choose_wireless_file()
+        self.assertEqual(browse.call_args.kwargs['filetypes'][0][1], ('*.hex', '*.cpio', '*.d133cfg'))
+        self.assertEqual(app.wireless_firmware.kind, 'w78')
+        app.wireless_file_name_var.set.assert_called_once_with(filename.name)
+        app.wireless_target_label_var.set.assert_called_once_with('W78E516DDG')
+        app.wireless_start_button.configure.assert_called_with(text='开始烧录', state=gui.tk.NORMAL)
+        invalid = self.write('损坏.hex', b'invalid')
+        self.assertFalse(app._set_wireless_file(invalid))
+        self.assertIsNone(app.wireless_firmware)
+        app.wireless_target_label_var.set.assert_called_with('无法识别')
+        app.wireless_start_button.configure.assert_called_with(text='开始烧录', state=gui.tk.DISABLED)
+        with patch.object(gui.wireless_batch, 'start') as start:
+            app._start_wireless()
+        start.assert_not_called()
 
-        self.assertEqual(app.active_page_key, 'w78')
-        self.assertEqual(list(app.pages), ['home', 'w78'])
-        app._page.assert_called_once_with('w78')
-        app._build_wireless_hex_card.assert_called_once_with(page)
-        self.assertIs(build_d133.call_args.args[2], page)
-        app.page_title_var.set.assert_called_once_with('无线烧录')
-        create_mode_var.assert_called_once_with(master=app.root, value=gui.WIRELESS_HEX_MODE)
-        self.assertEqual([call.kwargs['value'] for call in create_choice.call_args_list],
-                         [gui.WIRELESS_HEX_MODE, gui.WIRELESS_D133_MODE])
-        d133_card.grid_remove.assert_called_once()
-        hex_card.grid.assert_called_once()
+    def test_w78_confirms_even_for_one_station_before_routing_hex(self):
+        app = self.app
+        filename = self.write('通用.hex', b':02000400414277\n:00000001FF\n')
+        self.assertTrue(app._set_wireless_file(filename))
+        targets, key = [SimpleNamespace(host='192.0.2.10', port=5000)], bytes(32)
+        with patch.object(gui.wireless_batch, 'inputs', return_value=(targets, key)) as inputs, \
+                patch.object(gui.wireless_batch, 'start') as start, \
+                patch.object(gui.messagebox, 'askyesno', side_effect=(False, True)) as confirm:
+            app._start_wireless()
+            start.assert_not_called()
+            app._start_wireless()
+        inputs.assert_called_with(app, 'hex')
+        self.assertIn('接的是 W78E516DDG', confirm.call_args.args[1])
+        self.assertEqual(start.call_args.args[:5], (app, 'hex', '无线烧录', targets, key))
 
-        select_hex, select_d133 = [call.kwargs['command'] for call in create_choice.call_args_list]
-        mode_var.get.return_value = gui.WIRELESS_D133_MODE
-        select_d133()
-        d133_card.grid.assert_called_once()
-        hex_card.grid_remove.assert_called_once()
-        self.assertEqual(app.active_page_key, 'w78')
-        mode_var.get.return_value = gui.WIRELESS_HEX_MODE
-        select_hex()
-        self.assertEqual(hex_card.grid.call_count, 2)
-        self.assertEqual(d133_card.grid_remove.call_count, 2)
+    def test_d133_system_and_profile_route_to_one_usb_action(self):
+        app = self.app
+        ota = self.write('系统更新.cpio', cpio())
+        self.write(ota.name + '.sig', b'test signature')
+        config_body = (b'D133-HWCFG/3\nD133CBS\nD133CBV-QFN88-V1-2\nWJ101E5TAAUMNG10#\nCS001\n'
+                       b'ILI9881C-04T00GA MIPI-4L\nILI9881C\nGT9271\n800,1280\n')
+        profile = self.write('独立配置.d133cfg', config_body + sha256(config_body).digest())
+        for path, kind, caption in ((ota, 'd133', '开始更新'), (profile, 'd133cfg', '登记配置')):
+            with self.subTest(kind=kind), patch.object(gui.d133_proxy_ui, 'd133_render_package'), \
+                    patch.object(gui.d133_proxy_ui, 'start_update') as update:
+                self.assertTrue(app._set_wireless_file(path))
+                self.assertEqual(app.wireless_firmware.kind, kind)
+                app.wireless_mode_var.set.assert_called_with(gui.WIRELESS_D133_MODE)
+                app.wireless_start_button.configure.assert_called_with(text=caption, state=gui.tk.NORMAL)
+                app._start_wireless()
+                update.assert_called_once_with(app, app.wireless_firmware)
 
     def test_shared_stop_preserves_usb_stage_while_viewing_another_page(self):
         for committed, status in ((False, '取消未提交事务'), (True, '仅停止电脑等待')):

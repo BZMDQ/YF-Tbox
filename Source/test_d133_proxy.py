@@ -223,16 +223,16 @@ class ProxyTests(unittest.TestCase):
         # 模拟同一批目标的独立事务，明确区分数据发完、已经提交和已完成核对。
         relay = [SimpleNamespace(host=ip, port=5000) for ip in ('192.0.2.1', '192.0.2.2')]
         key = b'k' * 32
-        app = SimpleNamespace(is_running=False, root=object(),
-                              d133_proxy_path=Path('ota.cpio'), d133_proxy_signature=Path('ota.cpio.sig'))
+        app = SimpleNamespace(is_running=False, root=object())
         package = proxy.Package(b'package', b'signature', '1.0.180')
+        firmware = SimpleNamespace(kind='d133', path=Path('ota.cpio'), payload=package)
         with patch.object(ui.wireless_batch, 'inputs', return_value=(relay, key)), \
                 patch.object(ui.wireless_batch, 'start') as start, \
                 patch.object(ui.messagebox, 'askyesno', return_value=True), \
                 patch.object(ui, 'd133_render_package'), \
                 patch.object(proxy, 'load_usb_file', return_value=package) as load:
-            ui.start_update(app)
-        load.assert_called_once_with(app.d133_proxy_path, app.d133_proxy_signature)
+            ui.start_update(app, firmware)
+        load.assert_not_called()
         _, kind, _, targets, batch_key, program = start.call_args.args
         self.assertEqual((kind, targets, batch_key), ('d133', relay, key))
 
@@ -261,15 +261,14 @@ class ProxyTests(unittest.TestCase):
     def test_pc_declines_usb_update_before_any_task(self):
         app = SimpleNamespace(
             is_running=False, root=object(),
-            d133_proxy_path=Path('ota.cpio'), d133_proxy_signature=Path('ota.cpio.sig'),
             d133_proxy_host_var=Mock(get=Mock(return_value='127.0.0.1')),
             _connection_inputs=Mock(return_value=(SimpleNamespace(host='127.0.0.1', port=5000), b'k' * 32)),
             _start_task=Mock(),
         )
         package = proxy.Package(b'package', b'signature', '1.0.170')
-        with patch.object(proxy, 'load_package', return_value=package), \
-                patch.object(ui.messagebox, 'askyesno', return_value=False) as confirm:
-            ui.start_update(app)
+        firmware = SimpleNamespace(kind='d133', path=Path('ota.cpio'), payload=package)
+        with patch.object(ui.messagebox, 'askyesno', return_value=False) as confirm:
+            ui.start_update(app, firmware)
         confirm.assert_called_once()
         app._start_task.assert_not_called()
 

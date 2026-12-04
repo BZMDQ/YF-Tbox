@@ -33,17 +33,18 @@ from local_tcp_client import (
     DeviceError, OTA_MAX_CHUNK_SIZE, OTA_LEGACY_CHUNK_SIZE, OTA_TRANSFER_WINDOW, OTA_RESPONSE_READ_SIZE,
     W78_CHUNK_SIZE, W78_LOGICAL_CHUNK_SIZES, SocketReader,
     W78_STATE_DONE, W78_STATE_FAILED, bind_lan_route, connect, frame, receive, request,
-    upload_w78_window, validate_package, check_ota_layout, validate_w78_filename, validate_w78_hex, parse_device_info,
+    upload_w78_window, validate_package, check_ota_layout, parse_device_info,
     request_wait, upload_ota_stream, W78StageTiming,
 )
 import boot_update_ui
 import d133_proxy_ui
 import wireless_batch
+from wireless_firmware import pick_wireless_firmware
 from operation_history import HistoryError, OperationHistory
 
 
 APP_TITLE = '研发工具箱'
-APP_VERSION = '0.8.79'
+APP_VERSION = '0.8.80'
 APP_ICON_FILE = 'research_toolbox.ico'
 APP_LOGO_FILE = 'wslogo.png'
 DEFAULT_PORT = 5000
@@ -831,10 +832,12 @@ class LocalTcpApp:
         self.key_var = tk.StringVar(value=self.key_path.name if self.key_path else '未导入 key 文件')
         self.package_var = tk.StringVar(value='未选择升级包')
         self.package_hint_var = tk.StringVar(value='')
-        self.w78_hex_path = None
-        self.w78_hex_name_var = tk.StringVar(value='未选择 HEX 文件')
-        self.w78_hex_summary_var = tk.StringVar(value='—')
-        self.w78_progress_text_var = tk.StringVar(value='等待选择 HEX 文件')
+        self.wireless_firmware = None
+        self.wireless_file_name_var = tk.StringVar(value='未选择烧录文件')
+        self.wireless_file_detail_var = tk.StringVar(value='.hex / .cpio / .d133cfg')
+        self.wireless_target_label_var = tk.StringVar(value='')
+        self.wireless_mode_var = tk.StringVar(master=self.root, value=WIRELESS_HEX_MODE)
+        self.w78_progress_text_var = tk.StringVar(value='等待选择文件')
         self.status_var = tk.StringVar(value='就绪')
         self.connection_summary_var = tk.StringVar(value='未设置设备 IP')
         self.connection_state_var = tk.StringVar(value='未连接')
@@ -1580,48 +1583,39 @@ class LocalTcpApp:
 
     def _build_w78_page(self):
         page = self._page('w78')
-        modes = self._page_card(page, 0, pady=(0, 8))
-        # 使用固定模式值，简繁转换只改变显示文字，保留当前选项。
-        self.wireless_mode_var = tk.StringVar(master=self.root, value=WIRELESS_HEX_MODE)
-        self.wireless_hex_choice = self._register_action(ctk.CTkRadioButton(
-            modes, text='HEX 烧录', variable=self.wireless_mode_var,
-            value=WIRELESS_HEX_MODE, command=self._show_wireless_mode, font=self._font(12, 'bold')))
-        self.wireless_hex_choice.pack(side='left', padx=(18, 20), pady=12)
-        self.wireless_d133_choice = self._register_action(ctk.CTkRadioButton(
-            modes, text='D133 USB A/B', variable=self.wireless_mode_var,
-            value=WIRELESS_D133_MODE, command=self._show_wireless_mode, font=self._font(12, 'bold')))
-        self.wireless_d133_choice.pack(side='left', padx=(0, 18), pady=12)
+        self._wireless_file_card(page)
         self.wireless_hex_card = self._build_wireless_hex_card(page)
-        self.wireless_d133_card = d133_proxy_ui.build_card(self, sys.modules[__name__], page, row=1)
+        self.wireless_d133_card = self._build_wireless_d133_card(page)
+
+        actions = self._rail_card('w78', '任务操作')
+        self.wireless_browse_button = self._rail_button(actions, '选择文件', self._choose_wireless_file)
+        self.wireless_start_button = self._rail_button(actions, '开始烧录', self._start_wireless, primary=True)
+        link = self._rail_card('w78', '连接', row=1)
+        endpoint = ctk.CTkFrame(link, fg_color='transparent')
+        endpoint.pack(fill='x', padx=12, pady=(1, 12))
+        self.wireless_link_address = ctk.CTkLabel(endpoint, textvariable=self.w78_host_var, font=('Consolas', 13))
+        self.wireless_link_address.pack(side='left')
+        ctk.CTkLabel(endpoint, textvariable=self.port_var, font=('Consolas', 12),
+                     text_color=COLORS['muted']).pack(side='right')
+
         self._show_wireless_mode()
+        self._refresh_wireless_controls()
         if self.is_running:
             self._set_controls_enabled(False)
 
     def _show_wireless_mode(self):
-        # 保留各模式已选的文件和设置，切换时仅更换可见表单。
-        if hasattr(self, 'wireless_hex_actions') and hasattr(self, 'wireless_d133_actions'):
-            show_d133 = self.wireless_mode_var.get() == WIRELESS_D133_MODE
-            self.wireless_link_address.configure(textvariable=self.d133_proxy_host_var if show_d133 else self.w78_host_var)
-            for active, card in ((not show_d133, self.wireless_hex_actions), (show_d133, self.wireless_d133_actions)):
-                if active:
-                    card.grid()
-                else:
-                    card.grid_remove()
-        if self.wireless_mode_var.get() == WIRELESS_D133_MODE:
-            self.wireless_hex_card.grid_remove()
-            self.wireless_d133_card.grid()
-        else:
-            self.wireless_d133_card.grid_remove()
-            self.wireless_hex_card.grid()
-
-    def _wireless_target_row(self, card):
-        row = ctk.CTkFrame(card, fg_color='transparent')
-        row.pack(fill='x', padx=18, pady=(12, 8))
-        ctk.CTkLabel(row, text='烧录对象', font=self._font(11, 'bold'),
-                     text_color=COLORS['text']).pack(side='left', padx=(0, 10))
-        return row
+        # 文件决定显示哪一组任务控件，切换时保留各自的设备清单。
+        show_d133 = self.wireless_mode_var.get() == WIRELESS_D133_MODE
+        host = self.d133_proxy_host_var if show_d133 else self.w78_host_var
+        self.wireless_link_address.configure(textvariable=host)
+        visible, hidden = ((self.wireless_d133_card, self.wireless_hex_card) if show_d133
+                           else (self.wireless_hex_card, self.wireless_d133_card))
+        hidden.grid_remove()
+        visible.grid()
 
     def _wireless_device_row(self, card, selector, host):
+        ctk.CTkLabel(card, text='目标设备', font=self._font(15, 'bold'),
+                     text_color=COLORS['text']).pack(anchor='w', padx=18, pady=(13, 0))
         self._build_named_selector(card, selector)
         row = ctk.CTkFrame(card, fg_color='transparent')
         row.pack(fill='x', padx=18, pady=(0, 9))
@@ -1633,32 +1627,60 @@ class LocalTcpApp:
                                     card, row, host, COLORS)
         return entry
 
-    def _wireless_file_card(self, card, name, detail):
-        box = ctk.CTkFrame(card, fg_color=COLORS['soft'], corner_radius=12)
-        box.pack(fill='x', padx=18, pady=(0, 10))
+    def _wireless_file_card(self, page):
+        box = self._page_card(page, 0)
         box.grid_columnconfigure(0, weight=1)
-        ctk.CTkLabel(box, textvariable=name,
-                     font=self._font(12, 'bold'), text_color=COLORS['text'],
-                     anchor='w').grid(row=0, column=0, sticky='ew', padx=14, pady=(13, 3))
-        ctk.CTkLabel(box, textvariable=detail,
-                     font=self._font(10), text_color=COLORS['cyan'], anchor='w',
-                     wraplength=600, justify='left').grid(
-                         row=1, column=0, sticky='ew', padx=14, pady=(0, 13))
+        ctk.CTkLabel(box, text='烧录文件', text_color=COLORS['muted'],
+                     font=self._font(11, 'bold')).grid(row=0, column=0, sticky='w', padx=18, pady=(13, 2))
+        target = ctk.CTkLabel(box, textvariable=self.wireless_target_label_var,
+                              font=self._font(11, 'bold'), corner_radius=8, padx=10, pady=3)
+        target.grid(row=0, column=1, sticky='e', padx=18, pady=(13, 2))
+
+        def update_target_tag(*_args):
+            # 无文件时不占空间，预检失败单独用错误状态显示。
+            if not self.wireless_target_label_var.get():
+                target.grid_remove()
+                return
+            tone = 'success' if self.wireless_firmware is not None else 'error'
+            target.configure(text_color=COLORS[f'{tone}_text'], fg_color=COLORS[f'{tone}_bg'])
+            target.grid()
+
+        self.wireless_target_label_var.trace_add('write', update_target_tag)
+        update_target_tag()
+        name = ctk.CTkLabel(box, textvariable=self.wireless_file_name_var, width=1,
+                            font=self._font(17, 'bold'), text_color=COLORS['text'],
+                            anchor='w', justify='left', wraplength=440)
+        name.grid(row=1, column=0, columnspan=2, sticky='ew', padx=18, pady=(3, 1))
+        detail = ctk.CTkLabel(box, textvariable=self.wireless_file_detail_var, width=1,
+                              font=self._font(11), text_color=COLORS['muted'], anchor='w',
+                              justify='left', wraplength=440)
+        detail.grid(row=2, column=0, columnspan=2, sticky='ew', padx=18, pady=(0, 14))
+
+        def wrap_file_text(event):
+            # 随内容区宽度折行，完整保留中文文件名。
+            width = max(150, round(event.width / box._get_widget_scaling()) - 36)
+            for label in (name, detail):
+                if label.cget('wraplength') != width:
+                    label.configure(wraplength=width)
+
+        box.bind('<Configure>', wrap_file_text, add='+')
 
     def _wireless_task_progress(self, card, percent, status, captions):
-        heading = ctk.CTkFrame(card, fg_color='transparent')
-        heading.pack(fill='x', padx=18, pady=(6, 6))
-        ctk.CTkLabel(heading, text='任务进度', font=self._font(16, 'bold')).pack(side='left')
-        ctk.CTkLabel(heading, textvariable=percent, font=('Consolas', 23),
+        panel = ctk.CTkFrame(card, fg_color=COLORS['soft'], corner_radius=10)
+        panel.pack(fill='x', padx=18, pady=(7, 15))
+        heading = ctk.CTkFrame(panel, fg_color='transparent')
+        heading.pack(fill='x', padx=12, pady=(8, 4))
+        ctk.CTkLabel(heading, text='任务进度', font=self._font(12, 'bold')).pack(side='left')
+        ctk.CTkLabel(heading, textvariable=percent, font=('Consolas', 21),
                      text_color=COLORS['teal']).pack(side='right')
         progress = ctk.CTkProgressBar(
-            card, height=9, corner_radius=6, progress_color=COLORS['teal'],
-            fg_color=COLORS['soft'],
+            panel, height=8, corner_radius=5, progress_color=COLORS['teal'],
+            fg_color=COLORS['border'],
         )
-        progress.pack(fill='x', padx=18, pady=(0, 8))
+        progress.pack(fill='x', padx=12, pady=(0, 5))
         progress.set(0)
-        stages = ctk.CTkFrame(card, fg_color='transparent')
-        stages.pack(fill='x', padx=18, pady=(0, 7))
+        stages = ctk.CTkFrame(panel, fg_color='transparent')
+        stages.pack(fill='x', padx=12)
         labels = []
         for i, caption in enumerate(captions):
             stages.grid_columnconfigure(i, weight=1, uniform='phase')
@@ -1666,9 +1688,9 @@ class LocalTcpApp:
                                  text_color=COLORS['muted'])
             label.grid(row=0, column=i, sticky='w')
             labels.append(label)
-        ctk.CTkLabel(card, textvariable=status,
+        ctk.CTkLabel(panel, textvariable=status,
                      font=self._font(10), text_color=COLORS['muted'],
-                     anchor='w', justify='left', wraplength=410).pack(fill='x', padx=18, pady=(0, 14))
+                     anchor='w', justify='left', wraplength=330).pack(fill='x', padx=12, pady=(0, 7))
         return progress, labels
 
     def _paint_wireless_stages(self, labels, active):
@@ -1677,50 +1699,21 @@ class LocalTcpApp:
 
     def _build_wireless_hex_card(self, page):
         card = self._page_card(page, 1, pady=(0, 8))
-
-        target_row = self._wireless_target_row(card)
-        self.w78_target_var = tk.StringVar(master=self.root, value='W78E516DDG')
-        self.w78_target_selector = self._register_action(ctk.CTkComboBox(
-            target_row, variable=self.w78_target_var,
-            values=['W78E516DDG', 'PIC24FJ256DA210', '其它目标（接口预留）'],
-            state='readonly', width=230, height=34,
-            command=self._select_w78_target))
-        self.w78_target_selector.pack(side='left')
-        self.w78_target_notice = ctk.CTkLabel(
-            card, text='请该型号暂不支持',
-            fg_color=COLORS['warning_bg'], text_color=COLORS['warning_text'],
-            corner_radius=8, anchor='w', justify='left')
         self.w78_host_entry = self._wireless_device_row(card, 'w78', self.w78_host_var)
-        self._wireless_file_card(card, self.w78_hex_name_var, self.w78_hex_summary_var)
-        self.wireless_hex_actions = self._rail_card('w78', '任务操作')
-        self.w78_hex_browse_button = self._rail_button(self.wireless_hex_actions, '选择文件', self._choose_w78_hex)
-        self.w78_program_button = self._rail_button(self.wireless_hex_actions, '开始烧录', self._upload_w78_wireless, primary=True)
-        link = self._rail_card('w78', '连接', row=1)
-        self.wireless_link_address = ctk.CTkLabel(link, textvariable=self.w78_host_var, font=('Consolas', 13))
-        self.wireless_link_address.pack(anchor='w', padx=12, pady=4)
-        ctk.CTkLabel(link, textvariable=self.port_var, font=('Consolas', 12),
-                     text_color=COLORS['muted']).pack(anchor='w', padx=12, pady=(0, 10))
-
         self.w78_percent_var = tk.StringVar(master=self.root, value='0%')
         self.w78_progress, self.w78_stage_labels = self._wireless_task_progress(
-            card, self.w78_percent_var, self.w78_progress_text_var, ('01  接收', '02  写入', '03  校验'))
-        self.w78_target_notice.pack(fill='x', padx=18, pady=(0, 10))
-        self.w78_target_notice.pack_forget()
-        self._select_w78_target(self.w78_target_var.get())
+            card, self.w78_percent_var, self.w78_progress_text_var, d133_proxy_ui.SYSTEM_STAGES)
+        # 设备列表过长时，仍在第一屏保留总体进度。
+        self.wireless_targets['hex'].anchor = self.w78_progress.master
         return card
 
-    def _select_w78_target(self, value):
-        connected = value.startswith(('W78E516DDG', 'PIC24FJ256DA210'))
-        notice = getattr(self, 'w78_target_notice', None)
-        if notice is not None:
-            if connected:
-                notice.pack_forget()
-            else:
-                notice.pack(fill='x', padx=18, pady=(0, 10), before=self.w78_progress)
-        for name in ('w78_hex_browse_button', 'w78_program_button'):
-            widget = getattr(self, name, None)
-            if widget is not None:
-                widget.configure(state=tk.NORMAL if connected and not self.is_running else tk.DISABLED)
+    def _build_wireless_d133_card(self, page):
+        card = self._page_card(page, 1, pady=(0, 8))
+        self.d133_proxy_host_entry = self._wireless_device_row(card, 'd133_usb', self.d133_proxy_host_var)
+        self.d133_proxy_progress, self.d133_proxy_stage_labels = self._wireless_task_progress(
+            card, self.d133_proxy_percent_var, self.d133_proxy_status_var, d133_proxy_ui.SYSTEM_STAGES)
+        self.wireless_targets['d133'].anchor = self.d133_proxy_progress.master
+        return card
 
     def _build_hex_page(self):
         page = self._page('hex')
@@ -2743,8 +2736,7 @@ class LocalTcpApp:
             widget.configure(state=state)
         for panel in getattr(self, 'wireless_targets', {}).values():
             panel.enable(enabled)
-        if hasattr(self, 'w78_target_var'):
-            self._select_w78_target(self.w78_target_var.get())
+        self._refresh_wireless_controls()
         self._refresh_boot_controls()
 
     def _set_connection_state(self, value):
@@ -3401,34 +3393,80 @@ class LocalTcpApp:
         except Exception as exc:
             messagebox.showerror('升级包无效', str(exc), parent=self.root)
 
-    def _choose_w78_hex(self):
-        initial_dir = self.w78_hex_path.parent if self.w78_hex_path else self.base_dir
+    def _refresh_wireless_controls(self):
+        if not hasattr(self, 'wireless_start_button'):
+            return
+        firmware = self.wireless_firmware
+        verb = {'d133': '开始更新', 'd133cfg': '登记配置'}
+        self.wireless_browse_button.configure(state=tk.DISABLED if self.is_running else tk.NORMAL)
+        self.wireless_start_button.configure(
+            text=verb.get(firmware.kind if firmware else None, '开始烧录'),
+            state=tk.NORMAL if firmware is not None and not self.is_running else tk.DISABLED,
+        )
+
+    def _choose_wireless_file(self):
+        if self.is_running:
+            return
+        initial_dir = self.wireless_firmware.path.parent if self.wireless_firmware else self.base_dir
         path = filedialog.askopenfilename(
             parent=self.root,
-            title='选择当前烧录对象的 Intel HEX 文件',
+            title='选择烧录文件',
             initialdir=str(initial_dir),
-            filetypes=[('Intel HEX 文件', '*.hex'), ('所有文件', '*.*')],
+            filetypes=[('支持的文件', ('*.hex', '*.cpio', '*.d133cfg')),
+                       ('Intel HEX', '*.hex'), ('D133 更新包', '*.cpio'),
+                       ('D133 屏幕配置包', '*.d133cfg')],
         )
-        if not path:
-            return
+        if path:
+            self._set_wireless_file(path)
+
+    def _set_wireless_file(self, path):
+        if self.is_running:
+            return False
+        # 新文件识别失败时清空旧任务，避免误操作上次选中的固件。
+        self.wireless_firmware = None
+        self.wireless_mode_var.set(WIRELESS_HEX_MODE)
+        self.wireless_file_name_var.set(Path(path).name)
+        self.w78_progress.set(0)
+        self.w78_percent_var.set('0%')
+        self._paint_wireless_stages(self.w78_stage_labels, -1)
+        self.w78_progress_text_var.set('等待选择有效文件')
         try:
-            selected = Path(path).resolve()
-            from pic24_hex import validate_pic24_hex
-            package = validate_pic24_hex(selected) if self.w78_target_var.get().startswith('PIC24') else validate_w78_hex(selected)
-            # 校验兼容传输名，但 Windows 界面只显示原始文件名。
-            validate_w78_filename(selected)
-            eof_marker_note = ' | 已忽略末尾 Ctrl+Z' if selected.stat().st_size != len(package) else ''
-            self.w78_hex_path = selected
-            self.w78_hex_name_var.set(selected.name)
-            self.w78_hex_summary_var.set(
-                f'{len(package):,} 字节 | Intel HEX 校验通过 | {self.w78_target_var.get()}\n'
-                f'{selected.name}{eof_marker_note}')
-            self.w78_progress.set(0)
-            self.w78_progress_text_var.set('HEX 已就绪，等待无线烧录')
-            self._append_log(
-                f'已选择 HEX：{selected.name}（{len(package):,} 字节，记录校验通过{eof_marker_note}）')
-        except Exception as exc:
-            messagebox.showerror('W78 HEX 无效', str(exc), parent=self.root)
+            firmware = pick_wireless_firmware(path)
+        except (OSError, ValueError) as exc:
+            self.wireless_target_label_var.set('无法识别')
+            self.wireless_file_detail_var.set(str(exc))
+            self._show_wireless_mode()
+            self._refresh_wireless_controls()
+            return False
+
+        self.wireless_firmware = firmware
+        self.wireless_target_label_var.set(firmware.target)
+        if firmware.kind in ('d133', 'd133cfg'):
+            self.wireless_mode_var.set(WIRELESS_D133_MODE)
+            package = firmware.payload
+            hardware = firmware.kind == 'd133cfg'
+            detail = (f'{package.code} · {package.resolution} · {package.panel} · {package.touch}'
+                      if hardware else f'系统 OTA {package.version} · {len(package.data):,} 字节')
+            d133_proxy_ui.d133_render_package(self, hardware)
+            self.d133_proxy_status_var.set('已就绪')
+        else:
+            detail = f'Intel HEX · {len(firmware.payload):,} 字节'
+            if firmware.has_eof_marker:
+                detail += ' · 已忽略末尾 Ctrl+Z'
+            self.w78_progress_text_var.set('已就绪')
+        self.wireless_file_detail_var.set(detail)
+        self._show_wireless_mode()
+        self._refresh_wireless_controls()
+        self._append_log(f'已选择 {firmware.target} 烧录文件：{firmware.path.name}（{detail}）')
+        return True
+
+    def _start_wireless(self):
+        if self.is_running or self.wireless_firmware is None:
+            return
+        if self.wireless_firmware.kind in ('d133', 'd133cfg'):
+            d133_proxy_ui.start_update(self, self.wireless_firmware)
+        else:
+            self._upload_w78_wireless()
 
     def _choose_hex_file(self):
         initial_dir = self.hex_file.parent if self.hex_file else self.base_dir
@@ -4665,39 +4703,25 @@ class LocalTcpApp:
         raise RuntimeError('PIC24 烧录失败：' + reasons.get(error, '错误码 %s' % error))
 
     def _upload_w78_wireless(self):
-        if self.is_running:
-            return
-        if not self.w78_target_var.get().startswith(('W78E516DDG', 'PIC24FJ256DA210')):
-            messagebox.showinfo('烧录对象尚未接入', '请选择已接入的烧录对象。', parent=self.root)
-            return
-        if not self.w78_hex_path or not self.w78_hex_path.is_file():
-            messagebox.showerror('未选择 HEX', '请先选择当前对象的完整 Intel HEX 文件。', parent=self.root)
+        firmware = self.wireless_firmware
+        if self.is_running or firmware is None or firmware.kind not in ('pic24', 'w78'):
             return
         try:
             targets, key = wireless_batch.inputs(self, 'hex')
         except ValueError as exc:
             messagebox.showerror('无法开始', str(exc), parent=self.root)
             return
-        hex_path = self.w78_hex_path
-        pic24 = self.w78_target_var.get().startswith('PIC24')
-        target_name = 'PIC24FJ256DA210' if pic24 else 'W78E516DDG'
+        hex_path = firmware.path
+        pic24 = firmware.kind == 'pic24'
+        target_name = firmware.target
         chunk_size = self.w78_chunk_size
-        if len(targets) > 1:
+        if len(targets) > 1 or firmware.verify_target:
             confirmation = (wireless_batch.confirmation_targets(targets)
                             + f'\n\n{target_name}\n{hex_path.name}')
-            if not messagebox.askyesno('确认批量无线烧录', confirmation, parent=self.root):
+            if firmware.verify_target:
+                confirmation += '\n\n请核对这些工位接的是 W78E516DDG。'
+            if not messagebox.askyesno('确认无线烧录', confirmation, parent=self.root):
                 return
-
-        def prepare():
-            from pic24_hex import validate_pic24_hex
-
-            # 同一批设备共享一次 HEX 格式校验后的数据。
-            if pic24:
-                package, extent = validate_pic24_hex(hex_path), None
-            else:
-                package, extent = validate_w78_hex(hex_path, include_extent=True)
-            filename = validate_w78_filename(hex_path)
-            return lambda target: program(target, package, extent, filename)
 
         def program(target, package, extent, filename):
             stop_event = target.cancel
@@ -4918,7 +4942,9 @@ class LocalTcpApp:
                         show(0, capacity, f'HEX 已校验 | {received:,} 字节', 1)
                 raise TimeoutError('等待目标烧录完成超时；请查看开发板状态。')
 
-        wireless_batch.start(self, 'hex', '无线烧录', targets, key, None, prepare=prepare)
+        # 所有工位共享选择时已经校验的同一份数据，避免文件修改后影响传输。
+        wireless_batch.start(self, 'hex', '无线烧录', targets, key,
+                             lambda target: program(target, firmware.payload, firmware.extent, firmware.wire_name))
 
     @contextmanager
     def _ota_batch_session(self, args, key, stop_event, host, total, digest, on_info, layout):
