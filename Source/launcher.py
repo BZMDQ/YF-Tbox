@@ -193,6 +193,30 @@ def main() -> None:
                 app._select_ota_board('STM32F750')
                 assert app.nav_buttons['boot'].cget('state') == 'normal'
                 assert 'App' not in app.browse_button.cget('text')
+                # 模拟后台返回，验证已打包的扫码控件、任务路由和开始按钮仍分开。
+                from types import SimpleNamespace
+                callbacks = []
+                real_fetch = app._fetch_from_firmware_server
+                app._fetch_from_firmware_server = lambda _operation, callback: callbacks.append(callback)
+                try:
+                    app._show_page('home')
+                    assert app.server_scan_entry.winfo_manager() == 'pack'
+                    app.server_scan_var.set('000ABC')
+                    assert app._submit_firmware_scan() == 'break'
+                    assert app.firmware_server_pending and app.active_page_key == 'home'
+                    callbacks.pop()(SimpleNamespace(wireless=gui.pick_wireless_firmware(w78_file)), '')
+                    assert app.active_page_key == 'w78'
+                    assert app.wireless_firmware.kind == 'w78' and not app.is_running
+                    app._show_page('ota')
+                    app._select_ota_board('D133CBS · ArtInChip')
+                    item = SimpleNamespace(name='服务器测试.ota.bin', version='1.5.39')
+                    assert app._select_server_item(item)
+                    callbacks.pop()(SimpleNamespace(wireless=None, item=item, ota_data=b'checked'), '')
+                    assert app.active_page_key == 'ota' and app.ota_board_var.get() == 'STM32F750'
+                    assert app.package_path.name == item.name and app.server_ota_data == b'checked'
+                    assert not app.is_running
+                finally:
+                    app._fetch_from_firmware_server = real_fetch
                 app._show_page('listen')
                 assert app.listen_button.cget('text') == '保持信息连接'
                 report.write_text(json.dumps({'ok': True, 'version': gui.APP_VERSION,
@@ -203,6 +227,7 @@ def main() -> None:
                                               'listen_ui_checked': True,
                                               'wireless_modes_checked': True,
                                               'wireless_file_autodetection_checked': True,
+                                              'firmware_server_routing_checked': True,
                                               'boot_entry_checked': True,
                                               'boot_key_required': True,
                                               'boot_d133_isolation_checked': True,

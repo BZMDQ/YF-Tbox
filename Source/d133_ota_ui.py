@@ -13,6 +13,7 @@ def install(gui):
     def change(self,value):
         self.ota_board_var.set(value)
         # 切换开发板即清除包，防止把上一个平台的包带入新平台任务。
+        self.server_ota_data = None
         self.package_path=None;self.package_version=None;self.package_var.set('请选择 '+('ota.cpio' if selected(self) else '系统 OTA 升级包'))
         self.package_hint_var.set('D133 · CPIO + RSA 签名' if selected(self) else 'STM32F750 系统 OTA')
         self.browse_button.configure(text='选择 CPIO…' if selected(self) else '选择系统 OTA…')
@@ -38,6 +39,8 @@ def install(gui):
         data=path.read_bytes();version=validate_cpio(data)
         signature=Path(str(path)+'.sig')
         if not signature.is_file() or not 1<=signature.stat().st_size<=512:raise ValueError('缺少同名 RSA 签名文件 '+signature.name)
+        self._invalidate_firmware_server_selection()
+        self.server_ota_data = None
         self.package_path=path;self.package_version=version;self.package_var.set(path.name)
         self.package_hint_var.set(f'D133CBS | 版本 {version} | {len(data):,} 字节 | CPIO 校验通过 | RSA 由开发板验证')
     def choose(self):

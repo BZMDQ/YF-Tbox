@@ -38,16 +38,19 @@ from local_tcp_client import (
 )
 import boot_update_ui
 import d133_proxy_ui
+import firmware_server
+import firmware_server_ui
 import wireless_batch
 from wireless_firmware import pick_wireless_firmware
 from operation_history import HistoryError, OperationHistory
 
 
 APP_TITLE = '研发工具箱'
-APP_VERSION = '0.8.80'
+APP_VERSION = '0.8.81'
 APP_ICON_FILE = 'research_toolbox.ico'
 APP_LOGO_FILE = 'wslogo.png'
 DEFAULT_PORT = 5000
+DEFAULT_FIRMWARE_SERVER = 'http://192.168.18.97:8770'
 W78_STATUS_INTERVAL = 0.10  # 顺序查询，快速任务更容易采到；不改变烧录传输窗口。
 WIRELESS_HEX_MODE = 'hex'
 WIRELESS_D133_MODE = 'd133'
@@ -730,6 +733,7 @@ class LocalTcpApp:
         self.close_pending = False
         self.package_path = None
         self.package_version = None
+        self.server_ota_data = None
         self.boot_image_path = self.boot_package = None
         self.boot_update_running = self.boot_commit_started = False
         d133_proxy_ui.initialize(self, sys.modules[__name__])
@@ -748,6 +752,14 @@ class LocalTcpApp:
         self._scroll_after_ids = {}
         self._scroll_targets = {}
         settings = self._load_settings()
+        try:
+            self.firmware_server = firmware_server.normalize_server(
+                settings.get('firmware_server') or DEFAULT_FIRMWARE_SERVER)
+        except ValueError:
+            self.firmware_server = DEFAULT_FIRMWARE_SERVER
+        self.firmware_server_pending = False
+        self.firmware_server_serial = 0
+        self.server_scan_var = tk.StringVar(master=self.root)
         self.ui_language = settings.get('language', 'zh-CN')
         try:
             self.ota_chunk_size = int(settings.get('ota_chunk_size', OTA_MAX_CHUNK_SIZE))
@@ -897,6 +909,7 @@ class LocalTcpApp:
             values = {
                 'host': self.host_var.get().strip(),
                 'port': port,
+                'firmware_server': self.firmware_server,
                 'w78_host': self.w78_host_var.get().strip()
                 if hasattr(self, 'w78_host_var') else '',
                 'd133_usb_host': self.d133_proxy_host_var.get().strip(),
@@ -980,7 +993,7 @@ class LocalTcpApp:
         dialog = ctk.CTkToplevel(self.root)
         self.settings_window = dialog
         dialog.title('设置')
-        dialog.geometry('540x510')
+        dialog.geometry('540x565')
         dialog.resizable(False, False)
         dialog.transient(self.root)
         dialog.grab_set()
@@ -989,10 +1002,6 @@ class LocalTcpApp:
         card.pack(fill='both', expand=True, padx=15, pady=15)
         ctk.CTkLabel(card, text='工具设置', font=self._font(19, 'bold'),
                      text_color=COLORS['text']).pack(anchor='w', padx=18, pady=(17, 4))
-        ctk.CTkLabel(
-            card, text='选择界面语言，并设置网络发送分块大小。',
-            font=self._font(10), text_color=COLORS['muted'], anchor='w',
-        ).pack(fill='x', padx=18, pady=(0, 14))
 
         def add_setting_row(label, variable, values):
             row = ctk.CTkFrame(card, fg_color='transparent')
@@ -1039,6 +1048,13 @@ class LocalTcpApp:
         ctk.CTkLabel(card, text='多个范围用分号分隔。刷新设备会读取开发板当前名称。',
                      text_color=COLORS['muted']).pack(fill='x', padx=18)
 
+        ctk.CTkLabel(card, text='测机服务器地址', anchor='w').pack(fill='x', padx=18, pady=(9, 3))
+        server_address = tk.StringVar(master=dialog, value=self.firmware_server)
+        server_entry = ctk.CTkEntry(card, textvariable=server_address,
+                                    placeholder_text='http://192.168.18.97:8770')
+        server_entry._toolbox_user_data = True
+        server_entry.pack(fill='x', padx=18)
+
         actions = ctk.CTkFrame(card, fg_color='transparent')
         actions.pack(fill='x', padx=18, pady=(13, 16))
 
@@ -1067,6 +1083,15 @@ class LocalTcpApp:
             except ValueError as exc:
                 messagebox.showerror('扫描范围无效', str(exc), parent=dialog)
                 return
+            try:
+                origin = firmware_server.normalize_server(server_address.get())
+            except ValueError as exc:
+                messagebox.showerror('测机服务器地址无效', str(exc), parent=dialog)
+                server_entry.focus_set()
+                return
+            if origin != self.firmware_server:
+                self._invalidate_firmware_server_selection()
+                self.firmware_server = origin
             self.device_scan_ranges = self.settings_scan_var.get().strip()
             self.ui_language = new_language
             self.ota_chunk_size = ota_kib * 1024
@@ -1165,6 +1190,9 @@ class LocalTcpApp:
                      font=self._font(25, 'bold'), text_color=COLORS['text']).pack(anchor='w')
         header_actions = ctk.CTkFrame(header, fg_color='transparent')
         header_actions.grid(row=0, column=1, sticky='e')
+        self.server_scan_entry = firmware_server_ui.build_scan_entry(self, sys.modules[__name__], header_actions)
+        self.server_scan_entry.pack(side='left', padx=(0, 10))
+        self.root.bind('<F8>', self._focus_firmware_scan, add='+')
         ctk.CTkLabel(header_actions, textvariable=self.connection_summary_var,
             font=self._font(12, 'bold'), text_color=COLORS['text'],
             wraplength=220).pack(side='left', padx=(0, 8))
@@ -1203,6 +1231,7 @@ class LocalTcpApp:
         self.pages = {}
         self.action_widgets = []
         self.action_widgets.append(self.settings_button)
+        self.action_widgets.append(self.server_scan_entry)
         # Build the landing page first. Construct other pages only when opened.
         self.page_builders = {
             'listen': self._build_listen_page,
@@ -1514,6 +1543,7 @@ class LocalTcpApp:
         self.ota_file_box = file_box
         self.ota_rail = self._rail_card('ota', '升级操作')
         self.browse_button = self._rail_button(self.ota_rail, '选择系统 OTA…', self._choose_package)
+        self._rail_button(self.ota_rail, '服务器文件', self._open_firmware_server_catalog)
 
         ctk.CTkLabel(
             card, text='目标设备',
@@ -1589,6 +1619,7 @@ class LocalTcpApp:
 
         actions = self._rail_card('w78', '任务操作')
         self.wireless_browse_button = self._rail_button(actions, '选择文件', self._choose_wireless_file)
+        self._rail_button(actions, '服务器文件', self._open_firmware_server_catalog)
         self.wireless_start_button = self._rail_button(actions, '开始烧录', self._start_wireless, primary=True)
         link = self._rail_card('w78', '连接', row=1)
         endpoint = ctk.CTkFrame(link, fg_color='transparent')
@@ -2578,6 +2609,9 @@ class LocalTcpApp:
                 kind, value = self.events.get_nowait()
                 if kind == 'log':
                     self._append_log(value)
+                elif kind == 'firmware_server_result':
+                    callback, result, error = value
+                    callback(result, error)
                 elif kind == 'settings_saved':
                     if value:
                         self._append_log('配置保存失败：' + value)
@@ -2967,6 +3001,8 @@ class LocalTcpApp:
                 return
         else:
             args, key = None, None
+        if getattr(self, 'firmware_server_pending', False):
+            self._invalidate_firmware_server_selection()
         if getattr(self, 'device_scan_running', False):
             # 新的业务连接开始时释放扫描资源，避免争用同一设备。
             self._cancel_device_scan()
@@ -3373,6 +3409,8 @@ class LocalTcpApp:
             raise ValueError('已取消独立 App 更新，请选择包含全部 App 的系统 OTA 包。')
         package = path.read_bytes()
         version = validate_package(package)
+        self._invalidate_firmware_server_selection()
+        self.server_ota_data = None
         self.package_path = path
         self.package_version = version
         self.package_var.set(path.name)
@@ -3393,6 +3431,106 @@ class LocalTcpApp:
         except Exception as exc:
             messagebox.showerror('升级包无效', str(exc), parent=self.root)
 
+    def _focus_firmware_scan(self, _event=None):
+        if not self.is_running:
+            self.server_scan_entry.focus_set()
+        return 'break'
+
+    def _open_firmware_server_catalog(self):
+        if not self.is_running:
+            firmware_server_ui.open_catalog(self, sys.modules[__name__])
+
+    def _fetch_from_firmware_server(self, operation, callback):
+        origin = self.firmware_server
+
+        def run():
+            try:
+                result, error = operation(origin), ''
+            except Exception as exc:
+                result, error = None, str(exc) or '测机服务器请求失败。'
+            # 网络和文件预检在后台执行，只有界面线程处理选档结果。
+            self._post('firmware_server_result', (callback, result, error))
+
+        threading.Thread(target=run, name='测机服务器', daemon=True).start()
+
+    def _load_server_catalog(self, callback):
+        origin = self.firmware_server
+
+        def finish(result, error):
+            if origin != self.firmware_server:
+                callback(None, '服务器地址已修改，请重新打开文件列表。')
+            else:
+                callback(result, error)
+
+        self._fetch_from_firmware_server(firmware_server.list_firmware, finish)
+
+    def _invalidate_firmware_server_selection(self):
+        self.firmware_server_serial += 1
+        self.firmware_server_pending = False
+
+    def _begin_firmware_server_selection(self, operation, waiting_text):
+        if self.is_running:
+            return False
+        if self.firmware_server_pending:
+            self._set_status('正在读取上一个文件，请稍后重试')
+            return False
+        self._invalidate_firmware_server_selection()
+        serial = self.firmware_server_serial
+        self.firmware_server_pending = True
+        # 新选档开始时撤下旧文件，失败时也不会误烧上一次的固件。
+        self._clear_wireless_file()
+        self._clear_ota_package()
+        self._set_status(waiting_text)
+
+        def finish(result, error):
+            if serial != self.firmware_server_serial:
+                return
+            self.firmware_server_pending = False
+            if self.is_running or self.close_pending:
+                return
+            if error:
+                self._append_log('测机服务器选档失败：' + error)
+                self._set_status('选档失败：' + error.splitlines()[0])
+                return
+            self._apply_firmware_server_selection(result)
+            self._set_status('服务器文件已就绪')
+
+        self._fetch_from_firmware_server(operation, finish)
+        return True
+
+    def _select_server_item(self, item):
+        return self._begin_firmware_server_selection(
+            lambda origin: firmware_server.download_firmware(origin, item), '正在读取服务器文件')
+
+    def _submit_firmware_scan(self, _event=None):
+        code = self.server_scan_var.get().strip()
+        if code and self._begin_firmware_server_selection(
+                lambda origin: firmware_server.select_product(origin, code), '正在匹配产品码'):
+            self.server_scan_var.set('')
+        return 'break'
+
+    def _apply_firmware_server_selection(self, selection):
+        if selection.wireless is not None:
+            self._show_page('w78')
+            self._apply_wireless_firmware(selection.wireless)
+            return
+        self._show_page('ota')
+        if self.ota_board_var.get() != 'STM32F750':
+            self._select_ota_board('STM32F750')
+        item = selection.item
+        self.server_ota_data = selection.ota_data
+        self.package_path = Path(item.name)
+        self.package_version = item.version
+        self.package_var.set(item.name)
+        self.package_hint_var.set(f'版本 {item.version} · {len(selection.ota_data):,} 字节 · 服务器')
+        self._append_log(f'已选择服务器系统 OTA：{item.name}（{item.version}）')
+
+    def _clear_ota_package(self):
+        self.server_ota_data = None
+        self.package_path = self.package_version = None
+        self.package_var.set('未选择升级包')
+        self.package_hint_var.set('')
+
     def _refresh_wireless_controls(self):
         if not hasattr(self, 'wireless_start_button'):
             return
@@ -3408,6 +3546,8 @@ class LocalTcpApp:
         if self.is_running:
             return
         initial_dir = self.wireless_firmware.path.parent if self.wireless_firmware else self.base_dir
+        if not initial_dir.is_dir():
+            initial_dir = self.base_dir
         path = filedialog.askopenfilename(
             parent=self.root,
             title='选择烧录文件',
@@ -3422,24 +3562,36 @@ class LocalTcpApp:
     def _set_wireless_file(self, path):
         if self.is_running:
             return False
-        # 新文件识别失败时清空旧任务，避免误操作上次选中的固件。
-        self.wireless_firmware = None
-        self.wireless_mode_var.set(WIRELESS_HEX_MODE)
+        self._invalidate_firmware_server_selection()
+        self._clear_wireless_file()
         self.wireless_file_name_var.set(Path(path).name)
-        self.w78_progress.set(0)
-        self.w78_percent_var.set('0%')
-        self._paint_wireless_stages(self.w78_stage_labels, -1)
-        self.w78_progress_text_var.set('等待选择有效文件')
         try:
             firmware = pick_wireless_firmware(path)
         except (OSError, ValueError) as exc:
             self.wireless_target_label_var.set('无法识别')
             self.wireless_file_detail_var.set(str(exc))
+            self.w78_progress_text_var.set('等待选择有效文件')
+            return False
+        self._apply_wireless_firmware(firmware)
+        return True
+
+    def _clear_wireless_file(self):
+        self.wireless_firmware = None
+        self.wireless_mode_var.set(WIRELESS_HEX_MODE)
+        self.wireless_file_name_var.set('未选择烧录文件')
+        self.wireless_file_detail_var.set('.hex / .cpio / .d133cfg')
+        self.wireless_target_label_var.set('')
+        self.w78_progress_text_var.set('等待选择文件')
+        if hasattr(self, 'w78_progress'):
+            self.w78_progress.set(0)
+            self.w78_percent_var.set('0%')
+            self._paint_wireless_stages(self.w78_stage_labels, -1)
             self._show_wireless_mode()
             self._refresh_wireless_controls()
-            return False
 
+    def _apply_wireless_firmware(self, firmware):
         self.wireless_firmware = firmware
+        self.wireless_file_name_var.set(firmware.path.name)
         self.wireless_target_label_var.set(firmware.target)
         if firmware.kind in ('d133', 'd133cfg'):
             self.wireless_mode_var.set(WIRELESS_D133_MODE)
@@ -3458,7 +3610,6 @@ class LocalTcpApp:
         self._show_wireless_mode()
         self._refresh_wireless_controls()
         self._append_log(f'已选择 {firmware.target} 烧录文件：{firmware.path.name}（{detail}）')
-        return True
 
     def _start_wireless(self):
         if self.is_running or self.wireless_firmware is None:
@@ -5021,12 +5172,14 @@ class LocalTcpApp:
 
         package_path = self.package_path
         expected_version = self.package_version
+        server_ota_data = self.server_ota_data
         self._reset_ota_target_rows(hosts)
         self.connection_summary_var.set(f'{len(hosts)} 台设备 | {base_args.port}')
         self.ota_batch_running = True
 
         def action(_args, _key, stop_event):
-            package = package_path.read_bytes()
+            # 服务器包使用已核验的字节，不依赖临时下载路径。
+            package = server_ota_data if server_ota_data is not None else package_path.read_bytes()
             version = validate_package(package)
             layout = struct.unpack_from('<I', package, 8)[0]
             digest = hashlib.md5(package).hexdigest().encode('ascii')
@@ -5254,6 +5407,7 @@ def main():
     except (OSError, tk.TclError):
         pass
     app = LocalTcpApp(root)
+    root.after_idle(app._focus_firmware_scan)
     # 界面完成创建后自动扫描一次，启动检查模式不调用这里。
     if hasattr(app, '_discover_devices'):
         root.after_idle(lambda: app._discover_devices(startup=True))

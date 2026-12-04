@@ -16,7 +16,7 @@ if ([string]::IsNullOrWhiteSpace($WorkPath)) {
     $work = [IO.Path]::GetFullPath($WorkPath)
 }
 if ([string]::IsNullOrWhiteSpace($OutputPath)) {
-    $OutputPath = Join-Path $root 'ResearchToolbox_0.8.80.exe'
+    $OutputPath = Join-Path $root 'ResearchToolbox_0.8.81.exe'
 }
 $output = [IO.Path]::GetFullPath($OutputPath)
 $dist = Split-Path -Parent $output
@@ -90,6 +90,8 @@ $arguments = @(
     '--hidden-import', 'd133_proxy_ui',
     '--hidden-import', 'wireless_batch',
     '--hidden-import', 'wireless_firmware',
+    '--hidden-import', 'firmware_server',
+    '--hidden-import', 'firmware_server_ui',
     '--hidden-import', 'dataclasses',
     '--hidden-import', 'base64',
     '--hidden-import', 'contextlib',

@@ -20,6 +20,7 @@ class WirelessPageTests(unittest.TestCase):
         self.app = app
         app.root = Mock()
         app.is_running = False
+        app.firmware_server_serial = 0
         app.wireless_firmware = None
         app.base_dir = self.folder
         app.w78_chunk_size = 32768
@@ -44,8 +45,8 @@ class WirelessPageTests(unittest.TestCase):
             app._choose_wireless_file()
         self.assertEqual(browse.call_args.kwargs['filetypes'][0][1], ('*.hex', '*.cpio', '*.d133cfg'))
         self.assertEqual(app.wireless_firmware.kind, 'w78')
-        app.wireless_file_name_var.set.assert_called_once_with(filename.name)
-        app.wireless_target_label_var.set.assert_called_once_with('W78E516DDG')
+        self.assertEqual(app.wireless_file_name_var.set.call_args.args[0], filename.name)
+        self.assertEqual(app.wireless_target_label_var.set.call_args.args[0], 'W78E516DDG')
         app.wireless_start_button.configure.assert_called_with(text='开始烧录', state=gui.tk.NORMAL)
         invalid = self.write('损坏.hex', b'invalid')
         self.assertFalse(app._set_wireless_file(invalid))
