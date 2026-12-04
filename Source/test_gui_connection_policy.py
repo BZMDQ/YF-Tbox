@@ -44,6 +44,28 @@ class EventPumpPerformance(unittest.TestCase):
             scheduled.pop(0)()
         self.assertEqual(seen, list(range(count)))
 
+    def test_ota_progress_coalesces_updates_and_keeps_the_terminal_value(self):
+        app = gui.LocalTcpApp.__new__(gui.LocalTcpApp)
+        app.events = queue.Queue()
+        app.close_pending = False
+        app.root = SimpleNamespace(winfo_exists=lambda: True, after=Mock())
+        app._append_log = Mock()
+        app.progress = Mock()
+        host = '192.0.2.20'
+        row = {'status_var': Mock(), 'status_label': Mock(), 'progress': Mock(),
+               'progress_text_var': Mock(get=Mock(return_value='0%')), 'fraction': 0.0}
+        app.ota_device_rows = {host: row}
+        for sent in range(70):
+            app.events.put(('ota_target_progress', (host, sent, 100)))
+        app.events.put(('ota_target_status', (host, '升级完成')))
+        with patch.object(gui.time, 'perf_counter', return_value=0):
+            app._poll_events()
+        row['progress'].set.assert_called_once_with(1.0)
+        row['progress_text_var'].set.assert_called_once_with('100%')
+        row['status_var'].set.assert_called_once_with('升级完成')
+        app.progress.set.assert_called_once_with(1.0)
+        app._append_log.assert_not_called()
+
     def scan_app(self):
         class ScanApp(gui.LocalTcpApp):
             pass

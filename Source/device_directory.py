@@ -683,6 +683,15 @@ def install(gui):
         app.device_rows_need_refresh = False
         app.device_rows_refresh_after = None
         app.device_rows_render_after = None
+        app.device_choice_items = []
+        app.device_choice_by_ip = {}
+        app.device_choice_values = ['尚未添加设备']
+        app.device_label_to_ip = {}
+        app.device_views_dirty = {'home', 'w78', 'ota', 'fixture'}
+        app.device_view_selections = {}
+        app.device_view_refresh_after = None
+        app.overview_render_after = None
+        app.overview_render_signature = None
         app.device_online_ips = set()
         app.device_scan_queue = queue.PriorityQueue()
         app.device_scan_cancel = threading.Event()
@@ -702,44 +711,94 @@ def install(gui):
                      if (app.device_names.get(ip) or app.discovered_device_names.get(ip)) else ip)
                 for ip in sorted(addresses)]
 
-    def refresh_choices(app):
-        choices = labels(app)
-        values = [label for _, label in choices] or ['尚未添加设备']
-        by_ip = dict(choices)
-        app.device_label_to_ip = {label: ip for ip, label in choices}
-        def refresh_combo(combo, selected):
-            # 下拉选项不变时沿用原菜单，避免重复创建菜单项。
-            if getattr(combo, '_device_choice_values', None) != values:
-                combo.configure(values=values)
-                combo._device_choice_values = values
-            label = by_ip.get(selected, selected)
-            if combo.get() != label:
-                combo.set(label)
+    def refresh_combo(app, combo, selected, values=None):
+        values = app.device_choice_values if values is None else values
+        # 下拉选项不变时沿用原菜单，避免重复创建菜单项。
+        if getattr(combo, '_device_choice_values', None) != values:
+            combo.configure(values=values)
+            combo._device_choice_values = values
+        label = app.device_choice_by_ip.get(selected, selected)
+        if combo.get() != label:
+            combo.set(label)
 
-        if hasattr(app, 'device_combo'):
-            current = app.host_var.get().strip()
+    def selected_ip(app, kind):
+        if kind == 'w78':
+            return app.w78_host_var.get().strip()
+        if kind == 'd133_usb':
+            return app.d133_proxy_host_var.get().strip()
+        return getattr(app, 'ota_selected_ip', app.host_var.get().strip())
+
+    def view_selection(app, page):
+        if page == 'w78':
+            return selected_ip(app, 'w78'), selected_ip(app, 'd133_usb')
+        if page == 'ota':
+            return selected_ip(app, 'ota')
+        if page == 'fixture' and hasattr(app, 'fixture_host_var'):
+            return app.fixture_host_var.get().strip()
+        return None
+
+    def note_selection_change(app, page):
+        selection = view_selection(app, page)
+        if selection is not None and app.device_view_selections.get(page) != selection:
+            app.device_views_dirty.add(page)
+
+    def paint_device_view(app, page):
+        if page == 'home' and hasattr(app, 'device_combo'):
+            ip = app.host_var.get().strip()
             combo = app.device_combo
             # 自动扫描期间，保留此刻正在输入的地址。
             editing = app.device_scan_background and app.root.focus_get() == combo._entry
             if not editing:
-                refresh_combo(combo, current)
-        for kind, combo in app.named_device_selectors.items():
-            target_vars = {'w78': 'w78_host_var', 'd133_usb': 'd133_proxy_host_var'}
-            saved = getattr(app, target_vars.get(kind, ''), None)
-            selected = saved.get().strip() if saved is not None else getattr(app, 'ota_selected_ip', app.host_var.get().strip())
-            refresh_combo(combo, selected)
-        if hasattr(app, 'ota_hosts_input'):
-            refresh_ota_names(app)
-        current = app.host_var.get().strip()
-        name = app.device_names.get(current) or app.discovered_device_names.get(current, '')
-        summary = (name + ' | ' + current) if current and name else (current or '未设置设备 IP')
-        app.connection_summary_var.set(summary)
-        if hasattr(app, 'device_current_label_var'):
-            app.device_current_label_var.set(('当前选择：' + summary + (' | 已确认在线' if current in app.device_online_ips else ' | 历史记录／未确认')) if current else '输入或选择设备 IP')
+                refresh_combo(app, combo, ip)
+            state = '已确认在线' if ip in app.device_online_ips else '历史记录／未确认'
+            summary = f'当前选择：{display_label(app, ip)} | {state}' if ip else '输入或选择设备 IP'
+            if app.device_current_label_var.get() != summary:
+                app.device_current_label_var.set(summary)
+            render_overview(app, app.device_choice_items)
+        elif page in ('w78', 'ota'):
+            selectors = ('w78', 'd133_usb') if page == 'w78' else ('ota',)
+            for kind in selectors:
+                combo = app.named_device_selectors.get(kind)
+                if combo is not None:
+                    refresh_combo(app, combo, selected_ip(app, kind))
+            if page == 'ota' and hasattr(app, 'ota_hosts_input'):
+                refresh_ota_names(app)
+        elif page == 'fixture' and hasattr(app, 'fixture_device_combo'):
+            values = app.device_choice_values if app.device_choice_items else ['请先在总览添加设备']
+            refresh_combo(app, app.fixture_device_combo, app.fixture_host_var.get().strip(), values)
 
-        render_overview(app, choices)
-        if hasattr(app, '_fixture_refresh_device_choices'):
-            app._fixture_refresh_device_choices()
+    def request_device_view_refresh(app):
+        if (app.active_page_key not in app.device_views_dirty
+                or app.device_view_refresh_after is not None):
+            return
+
+        def repaint():
+            app.device_view_refresh_after = None
+            page = app.active_page_key
+            if page in app.device_views_dirty:
+                # 连续切页时仅绘制最终可见的设备内容。
+                app.device_views_dirty.discard(page)
+                paint_device_view(app, page)
+                app.device_view_selections[page] = view_selection(app, page)
+
+        app.device_view_refresh_after = app.root.after_idle(repaint)
+
+    def refresh_choices(app):
+        choices = labels(app)
+        if choices != app.device_choice_items:
+            app.device_choice_items = choices
+            app.device_choice_by_ip = dict(choices)
+            app.device_choice_values = [label for _, label in choices] or ['尚未添加设备']
+            app.device_label_to_ip = {label: ip for ip, label in choices}
+            app.device_views_dirty.update(('home', 'w78', 'ota', 'fixture'))
+        # 设备版本和在线状态可以变化，但设备名及地址不变。
+        app.device_views_dirty.add('home')
+        note_selection_change(app, app.active_page_key)
+        current = app.host_var.get().strip()
+        summary = display_label(app, current) if current else '未设置设备 IP'
+        if app.connection_summary_var.get() != summary:
+            app.connection_summary_var.set(summary)
+        request_device_view_refresh(app)
 
     def named_selector(app, parent, kind):
         row = ctk.CTkFrame(parent, fg_color='transparent')
@@ -761,13 +820,14 @@ def install(gui):
                 app._add_ota_target(ip)
             app._save_settings()
             app._refresh_device_choices()
-        choices = labels(app)
-        combo = app._register_action(ctk.CTkComboBox(row, values=[label for _, label in choices] or ['尚未添加设备'],
+        values = app.device_choice_values
+        combo = app._register_action(ctk.CTkComboBox(row, values=values,
                                                     command=choose, state='readonly', height=34))
         combo._toolbox_user_data = True
+        combo._device_choice_values = values
         combo.grid(row=0, column=1, sticky='ew')
         app.named_device_selectors[kind] = combo
-        app._refresh_device_choices()
+        refresh_combo(app, combo, selected_ip(app, kind))
 
     def display_label(app, ip):
         name = app.device_names.get(ip) or app.discovered_device_names.get(ip, '')
@@ -814,6 +874,18 @@ def install(gui):
         active = app.host_var.get().strip()
         snapshots = getattr(app, 'overview_snapshots', {})
         pane = app.overview_rows
+        desired = tuple(
+            (ip, label, snapshots.get(ip, {}).get('board'), snapshots.get(ip, {}).get('version'),
+             ip in app.device_online_ips)
+            for ip, label in choices
+        )
+        signature = active, desired
+        if app.overview_render_signature == signature:
+            return
+        app.overview_render_signature = signature
+        if app.overview_render_after is not None:
+            app.root.after_cancel(app.overview_render_after)
+            app.overview_render_after = None
 
         def make_row(values, ip=None):
             header = ip is None
@@ -850,33 +922,68 @@ def install(gui):
             app.overview_empty_label.grid(row=1, column=0, pady=12)
 
         # 只更新新增或状态变化的行，扫描时保留已有控件与滚动位置。
-        for index, (ip, label) in enumerate(choices, 1):
-            info = snapshots.get(ip, {})
-            online = ip in app.device_online_ips
+        def row_data(ip, label, board, version, online):
             name = label.rsplit(' | ', 1)[0] if ' | ' in label else '—'
-            values = (name, info.get('board'), ip, info.get('version'), '在线' if online else '未确认')
+            values = (name, board, ip, version, '在线' if online else '未确认')
             data = []
             for value, limit in zip(values, (13, 12, 17, 10, 8)):
                 value = str(value or '—')
                 data.append(value if len(value) <= limit else value[:limit - 1] + '…')
-            selected = ip == active
+            return data
+
+        pending = []
+        for index, details in enumerate(desired, 1):
+            ip, _, _, _, online = details
             existing = rows.get(ip)
-            if existing:
-                line, labels, old_index, old_data, old_selected = existing
-                for widget, old, new in zip(labels, old_data, data):
-                    if old != new:
-                        widget.configure(text=new)
-                if old_data[-1] != data[-1]:
-                    labels[-1].configure(text_color=gui.COLORS['success_text' if online else 'muted'])
-            else:
-                line, labels = make_row(data, ip)
+            if existing is None:
+                pending.append((index, details))
+                continue
+            data = row_data(*details)
+            selected = ip == active
+            line, labels, old_index, old_data, old_selected = existing
+            for widget, old, new in zip(labels, old_data, data):
+                if old != new:
+                    widget.configure(text=new)
+            if old_data[-1] != data[-1]:
                 labels[-1].configure(text_color=gui.COLORS['success_text' if online else 'muted'])
-                old_index, old_selected = None, None
             if old_index != index:
                 line.grid(row=index, column=0, sticky='ew', pady=2)
             if old_selected != selected:
                 line.configure(fg_color=gui.COLORS['success_bg'] if selected else 'transparent')
             rows[ip] = line, labels, index, data, selected
+
+        if not pending:
+            return
+        cursor = iter(pending)
+
+        def add_rows():
+            app.overview_render_after = None
+            if app.active_page_key != 'home':
+                app.overview_render_signature = None
+                app.device_views_dirty.add('home')
+                return
+            # 大范围扫描结果分批创建，让总览首批内容和切页事件优先执行。
+            deadline = time.perf_counter() + 0.006
+            for _ in range(8):
+                result = next(cursor, None)
+                if result is None:
+                    return
+                index, details = result
+                ip, _, _, _, online = details
+                selected = ip == active
+                data = row_data(*details)
+                line, labels = make_row(data, ip)
+                labels[-1].configure(text_color=gui.COLORS['success_text' if online else 'muted'])
+                line.grid(row=index, column=0, sticky='ew', pady=2)
+                if selected:
+                    line.configure(fg_color=gui.COLORS['success_bg'])
+                rows[ip] = line, labels, index, data, selected
+                if time.perf_counter() >= deadline:
+                    break
+            app.overview_render_after = app.root.after(8, add_rows)
+
+        # 先显示现有内容与表头，新设备跟随下一次列表刷新补齐。
+        app.overview_render_after = app.root.after(8, add_rows)
 
 
     def home(app):
@@ -1315,7 +1422,14 @@ def install(gui):
         app.device_scan_cancel.set()
 
     def show_page(app, page):
+        previous = app.active_page_key
         original_show_page(app, page)
+        if page != app.active_page_key:
+            return
+        if previous != page:
+            # 页面自身的目标选择也可能在隐藏期间改变。
+            note_selection_change(app, page)
+        request_device_view_refresh(app)
         if page == 'devices' and app.device_rows_need_refresh:
             request_address_refresh(app)
 
@@ -1510,7 +1624,8 @@ def install(gui):
     def close(app):
         cancel_discovery(app)
         app.device_manual_scan_pending = False
-        for pending in ('device_scan_after', 'device_rows_refresh_after', 'device_rows_render_after'):
+        for pending in ('device_scan_after', 'device_rows_refresh_after', 'device_rows_render_after',
+                        'device_view_refresh_after', 'overview_render_after'):
             callback = getattr(app, pending, None)
             if callback is not None:
                 try:

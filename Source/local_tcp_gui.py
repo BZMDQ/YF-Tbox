@@ -47,7 +47,7 @@ from operation_history import HistoryError, OperationHistory
 
 
 APP_TITLE = '研发工具箱'
-APP_VERSION = '0.8.82'
+APP_VERSION = '0.8.83'
 APP_ICON_FILE = 'research_toolbox.ico'
 APP_LOGO_FILE = 'wslogo.png'
 DEFAULT_PORT = 5000
@@ -1212,6 +1212,7 @@ class LocalTcpApp:
         self.running_card.grid_remove()
         self.rail_host = ctk.CTkScrollableFrame(rail, fg_color='transparent', corner_radius=0,
             width=self.rail_width - 20, scrollbar_button_color=COLORS['soft'])
+        self._reuse_scrollbar_position(self.rail_host)
         self.rail_host.grid(row=1, column=0, sticky='nsew')
         self.rail_host.grid_columnconfigure(0, weight=1)
         self.page_rails = {}
@@ -1349,12 +1350,25 @@ class LocalTcpApp:
         self.action_widgets.append(widget)
         return widget
 
+    @staticmethod
+    def _reuse_scrollbar_position(frame):
+        scrollbar = frame._scrollbar
+
+        def update(first, last):
+            position = float(first), float(last)
+            # 页面重新显示时 Canvas 可能重复报告同一位置，滑块不必重画。
+            if scrollbar.get() != position:
+                scrollbar.set(*position)
+
+        frame._parent_canvas.configure(yscrollcommand=update)
+
     def _page(self, key):
         page = ctk.CTkScrollableFrame(
             self.pages_frame, fg_color='transparent', corner_radius=0,
             scrollbar_button_color=COLORS['soft'],
             scrollbar_button_hover_color=COLORS['teal'],
         )
+        self._reuse_scrollbar_position(page)
         page.grid_columnconfigure(0, weight=1)
         self.pages[key] = page
         return page
@@ -2148,7 +2162,6 @@ class LocalTcpApp:
             # 与旧版首次打开时一致，取当前设备，随后保留操作者在本页的选择。
             self._fixture_preloaded = False
             self.fixture_host_var.set(self.host_var.get())
-            self._fixture_refresh_device_choices()
         if previous_page is not None:
             self._cancel_scroll_animation(previous_page)
             self.pages[previous_page].grid_remove()
@@ -2642,11 +2655,15 @@ class LocalTcpApp:
     def _poll_events(self):
         # 高速任务事件保留 FIFO 顺序，单轮用完预算就先让出界面线程。
         deadline = time.perf_counter() + UI_EVENT_BUDGET_S
+        ota_progress_hosts = set()
         try:
             for index in range(UI_EVENT_BATCH_LIMIT):
                 if index and time.perf_counter() >= deadline:
                     break
-                kind, value = self.events.get_nowait()
+                try:
+                    kind, value = self.events.get_nowait()
+                except queue.Empty:
+                    break
                 if kind == 'log':
                     self._append_log(value)
                 elif kind == 'firmware_server_result':
@@ -2721,18 +2738,13 @@ class LocalTcpApp:
                             row['status_label'].configure(text_color='#2563EB')
                         if status == '升级完成':
                             row['fraction'] = 1.0
-                            row['progress'].set(1.0)
-                            row['progress_text_var'].set('100%')
-                        self._update_ota_batch_progress()
+                            ota_progress_hosts.add(host)
                 elif kind == 'ota_target_progress':
                     host, sent, total = value
                     row = self.ota_device_rows.get(host)
                     if row is not None:
-                        fraction = sent / max(1, total)
-                        row['fraction'] = fraction
-                        row['progress'].set(fraction)
-                        row['progress_text_var'].set(f'{fraction * 100:.0f}%')
-                        self._update_ota_batch_progress()
+                        row['fraction'] = sent / max(1, total)
+                        ota_progress_hosts.add(host)
                 elif kind == 'ota_batch_status':
                     self._set_status(value)
                 elif kind == 'wireless_target':
@@ -2758,8 +2770,18 @@ class LocalTcpApp:
                     if value is self.stop_event:
                         self.w78_program_started = False
                         self._finish_task()
-        except queue.Empty:
-            pass
+            if ota_progress_hosts:
+                # 同一界面帧只绘制每台设备的最新进度，总进度合并更新一次。
+                for host in ota_progress_hosts:
+                    row = self.ota_device_rows.get(host)
+                    if row is None:
+                        continue
+                    fraction = row['fraction']
+                    row['progress'].set(fraction)
+                    percent = f'{fraction * 100:.0f}%'
+                    if row['progress_text_var'].get() != percent:
+                        row['progress_text_var'].set(percent)
+                self._update_ota_batch_progress()
         except Exception as exc:
             # A broken widget or unexpected event must never stop the UI
             # event pump; otherwise Stop would leave the window stuck.
