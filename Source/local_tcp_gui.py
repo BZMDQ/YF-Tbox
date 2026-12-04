@@ -37,6 +37,7 @@ from local_tcp_client import (
     request_wait, upload_ota_stream, W78StageTiming,
 )
 import boot_update_ui
+from background_discovery import BackgroundDiscovery
 import d133_proxy_ui
 import firmware_server
 import firmware_server_ui
@@ -46,7 +47,7 @@ from operation_history import HistoryError, OperationHistory
 
 
 APP_TITLE = '研发工具箱'
-APP_VERSION = '0.8.81'
+APP_VERSION = '0.8.82'
 APP_ICON_FILE = 'research_toolbox.ico'
 APP_LOGO_FILE = 'wslogo.png'
 DEFAULT_PORT = 5000
@@ -74,6 +75,7 @@ SWD_FREQUENCY_CHOICES = [
     SWD_FREQUENCY_LABELS[frequency] for frequency in SWD_FREQUENCIES_KHZ
 ]
 UI_FRAME_INTERVAL_MS = 8  # Best-effort 120 Hz UI updates on high-refresh displays.
+UI_IDLE_INTERVAL_MS = 24
 UI_EVENT_BATCH_LIMIT = 128
 UI_EVENT_BUDGET_S = 0.008
 SCROLL_EASING = 0.30
@@ -701,7 +703,6 @@ class LocalTcpApp:
     def __init__(self, root):
         self.root = root
         # 创建界面时同步启动网卡枚举，启动扫描可直接复用缓存。
-        threading.Thread(target=self._prewarm_network, name='LAN-prewarm', daemon=True).start()
         self.device_received_var = tk.StringVar(master=root, value='尚未收到设备数据')
         self.device_info_cache = None
         logo = Image.open(app_resource_path(APP_LOGO_FILE)).convert('RGBA')
@@ -875,15 +876,6 @@ class LocalTcpApp:
             self._append_log('未导入 Key：仍可读取设备信息；进行 OTA 时需在开发板确认。')
         self.root.after(UI_FRAME_INTERVAL_MS, self._poll_events)
         self.root.protocol('WM_DELETE_WINDOW', self._on_close)
-
-    @staticmethod
-    def _prewarm_network():
-        try:
-            from device_directory import lan_interfaces
-            lan_interfaces()
-        except Exception:
-            # 预热失败不阻止界面打开，真正建连时仍按正常流程重新查询。
-            pass
 
     def _load_settings(self):
         try:
@@ -1232,7 +1224,7 @@ class LocalTcpApp:
         self.action_widgets = []
         self.action_widgets.append(self.settings_button)
         self.action_widgets.append(self.server_scan_entry)
-        # Build the landing page first. Construct other pages only when opened.
+        # 首屏只创建总览；其余页面可在窗口显示后逐个预建。
         self.page_builders = {
             'listen': self._build_listen_page,
             'ota': self._build_ota_page,
@@ -1241,6 +1233,8 @@ class LocalTcpApp:
             'fixture': self._build_test_fixture_page,
             'boot': self._build_boot_page,
         }
+        self._page_preload_after = None
+        self._fixture_preloaded = False
         self._build_home_page()
         self._install_smooth_scrolling()
 
@@ -1304,8 +1298,6 @@ class LocalTcpApp:
         parent = self.page_rails.get(page)
         if parent is None:
             parent = ctk.CTkFrame(self.rail_host, fg_color='transparent')
-            parent.grid(row=0, column=0, sticky='ew')
-            parent.grid_remove()
             parent.grid_columnconfigure(0, weight=1)
             self.page_rails[page] = parent
         card = self._card(parent)
@@ -1363,7 +1355,6 @@ class LocalTcpApp:
             scrollbar_button_color=COLORS['soft'],
             scrollbar_button_hover_color=COLORS['teal'],
         )
-        page.grid(row=0, column=0, sticky='nsew')
         page.grid_columnconfigure(0, weight=1)
         self.pages[key] = page
         return page
@@ -1631,8 +1622,6 @@ class LocalTcpApp:
 
         self._show_wireless_mode()
         self._refresh_wireless_controls()
-        if self.is_running:
-            self._set_controls_enabled(False)
 
     def _show_wireless_mode(self):
         # 文件决定显示哪一组任务控件，切换时保留各自的设备清单。
@@ -2091,6 +2080,50 @@ class LocalTcpApp:
         self.u12_program_button.configure(
             state=tk.NORMAL if can_program else tk.DISABLED)
 
+    def _ensure_page(self, page):
+        if page not in self.pages:
+            builder = self.page_builders.get(page)
+            if builder is None:
+                return None
+            registered = len(self.action_widgets)
+            builder()
+            if self.is_running:
+                # 首次进入时只锁定这一页新增的控件，已建页面沿用当前任务状态。
+                for widget in self.action_widgets[registered:]:
+                    widget.configure(state=tk.DISABLED)
+        return self.pages.get(page)
+
+    def _start_page_preload(self):
+        if self._page_preload_after is None:
+            self.root.bind('<Destroy>', self._stop_page_preload, add='+')
+            self._page_preload_after = self.root.after(450, self._preload_next_page)
+
+    def _stop_page_preload(self, event):
+        if event.widget is self.root and self._page_preload_after is not None:
+            self.root.after_cancel(self._page_preload_after)
+            self._page_preload_after = None
+
+    def _preload_next_page(self):
+        self._page_preload_after = None
+        if self.close_pending or not self.root.winfo_exists():
+            return
+        order = ('w78', 'ota', 'listen', 'boot', 'fixture', 'devices')
+        remaining = [key for key in order if key in self.page_builders and key not in self.pages
+                     and (key != 'ota' or self.package_path is None)]
+        if not remaining:
+            return
+        if (self.is_running or self.firmware_server_pending or self.root.grab_current()
+                or not self.root.winfo_viewable() or time.monotonic() - self._last_page_switch < 0.30):
+            self._page_preload_after = self.root.after(220, self._preload_next_page)
+            return
+        # 保证所有 Tk 控件在界面线程创建；每次只建一页，页面和操作栏均保持隐藏。
+        page = remaining[0]
+        self._ensure_page(page)
+        if page == 'fixture':
+            self._fixture_preloaded = True
+        if len(remaining) > 1:
+            self._page_preload_after = self.root.after(100, self._preload_next_page)
+
     def _show_page(self, page):
         titles = {
             'home': '设备总览',
@@ -2102,36 +2135,41 @@ class LocalTcpApp:
             'fixture': '测试用具',
             'boot': '内部 BOOT',
         }
-        if page not in self.pages:
-            builder = getattr(self, 'page_builders', {}).get(page)
-            if builder is None:
-                return
-            builder()
         previous_page = self.active_page_key
-        if previous_page and previous_page != page:
-            self._cancel_scroll_animation(self.active_page_key)
+        if previous_page == page:
+            return
+        frame = self._ensure_page(page)
+        if frame is None:
+            return
+        discovery = getattr(self, 'background_discovery', None)
+        if discovery is not None:
+            discovery.note_activity()
+        if page == 'fixture' and self._fixture_preloaded:
+            # 与旧版首次打开时一致，取当前设备，随后保留操作者在本页的选择。
+            self._fixture_preloaded = False
+            self.fixture_host_var.set(self.host_var.get())
+            self._fixture_refresh_device_choices()
+        if previous_page is not None:
+            self._cancel_scroll_animation(previous_page)
+            self.pages[previous_page].grid_remove()
+            old_rail = self.page_rails.get(previous_page)
+            if old_rail is not None:
+                old_rail.grid_remove()
         self.active_page_key = page
-        for key, frame in self.pages.items():
-            if key == page:
-                frame.grid()
-            else:
-                frame.grid_remove()
-        for key, panel in getattr(self, 'page_rails', {}).items():
-            if key == page:
-                panel.grid()
-            else:
-                panel.grid_remove()
+        self._last_page_switch = time.monotonic()
+        frame.grid(row=0, column=0, sticky='nsew')
+        panel = self.page_rails.get(page)
+        if panel is not None:
+            panel.grid(row=0, column=0, sticky='ew')
         self.page_title_var.set(titles[page])
-        if getattr(self, 'is_running', False):
-            self._set_controls_enabled(False)
-        for key, button in self.nav_buttons.items():
+        for key in (previous_page, page):
+            button = self.nav_buttons.get(key)
+            if button is None:
+                continue
             active = key == page
             button.configure(
                 fg_color=COLORS['sidebar_active'] if active else 'transparent',
-                hover_color=COLORS['sidebar_active'],
                 text_color='#FFFFFF' if active else COLORS['sidebar_text'],
-                border_width=0,
-                border_color=COLORS['blue'] if active else COLORS['sidebar'],
             )
         if page == 'u12':
             self._refresh_u12_recovery_view()
@@ -2570,8 +2608,10 @@ class LocalTcpApp:
 
     def _set_status(self, value):
         self.status_var.set(value)
+        visible_scan = (getattr(self, 'device_scan_running', False)
+                        and not getattr(self, 'device_scan_background', False))
         if getattr(self, 'running_card', None) is not None:
-            if self.is_running or getattr(self, 'device_scan_running', False) or value not in ('就绪', ''):
+            if self.is_running or visible_scan or value not in ('就绪', ''):
                 self.running_card.grid()
             else:
                 self.running_card.grid_remove()
@@ -2585,7 +2625,7 @@ class LocalTcpApp:
         else:
             fg, text = COLORS['soft'], COLORS['muted']
         self.status_label.configure(text=f'● {value}', fg_color=fg, text_color=text)
-        if not (self.is_running or getattr(self, 'device_scan_running', False)) and hasattr(self, 'stop_button'):
+        if not (self.is_running or visible_scan) and hasattr(self, 'stop_button'):
             self.stop_button.pack_forget()
         elif hasattr(self, 'stop_button') and not self.stop_button.winfo_manager():
             self.stop_button.pack(fill='x', padx=12, pady=(0, 10))
@@ -2730,7 +2770,8 @@ class LocalTcpApp:
         if self.close_pending and not self.is_running and not self.stlink_check_running:
             return
         if self.root.winfo_exists():
-            self.root.after(UI_FRAME_INTERVAL_MS, self._poll_events)
+            interval = UI_FRAME_INTERVAL_MS if not self.events.empty() else UI_IDLE_INTERVAL_MS
+            self.root.after(interval, self._poll_events)
 
     def _finish_task(self):
         self.wireless_batch_job = None
@@ -3441,6 +3482,9 @@ class LocalTcpApp:
             firmware_server_ui.open_catalog(self, sys.modules[__name__])
 
     def _fetch_from_firmware_server(self, operation, callback):
+        if getattr(self, 'device_scan_background', False):
+            # 选档任务优先获取网络资源，等待后台扫描关闭自己的连接。
+            self._cancel_device_scan()
         origin = self.firmware_server
 
         def run():
@@ -5387,6 +5431,9 @@ class LocalTcpApp:
         self.root.destroy()
 
     def _on_close(self):
+        scheduler = getattr(self, 'background_discovery', None)
+        if scheduler is not None:
+            scheduler.stop()
         if self.is_running or self.stlink_check_running:
             self.close_pending = True
             if self.is_running:
@@ -5408,9 +5455,10 @@ def main():
         pass
     app = LocalTcpApp(root)
     root.after_idle(app._focus_firmware_scan)
-    # 界面完成创建后自动扫描一次，启动检查模式不调用这里。
+    root.after_idle(app._start_page_preload)
     if hasattr(app, '_discover_devices'):
-        root.after_idle(lambda: app._discover_devices(startup=True))
+        app.background_discovery = BackgroundDiscovery(app)
+        app.background_discovery.start()
     # Capture a useful Python stack if the UI stops servicing events.
     try:
         import faulthandler

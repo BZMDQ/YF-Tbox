@@ -33,8 +33,11 @@ _SCAN_MAX_ADDRESSES = 4096
 _SCAN_FIRST_LIMIT = 1024
 _SCAN_RETRY_LIMIT = 512
 _SCAN_STARTUP_LIMIT = 2048
+_SCAN_IDLE_LIMIT = 2048
+_SCAN_IDLE_CONCURRENCY = 128
 _SCAN_UI_BATCH = 128
 _SCAN_UI_INTERVAL_MS = 16
+_SCAN_UI_BACKGROUND_MS = 50
 _SCAN_UDP_WINDOW = 0.65
 _SCAN_UDP_DIRECT_AT = 0.12
 _SCAN_UDP_HEAD_START = 0.05
@@ -127,6 +130,22 @@ def configured_targets(value):
         if len(targets) > _SCAN_MAX_ADDRESSES:
             raise ValueError('单次扫描最多 4096 个地址')
     return sorted(targets, key=ipaddress.IPv4Address)
+
+
+def idle_targets(candidates, priority, current, offset):
+    """保留当前地址和一部分常用地址，分轮覆盖剩余候选。"""
+    if len(candidates) <= _SCAN_IDLE_LIMIT:
+        return list(candidates), 0
+    ordered = sorted(candidates, key=lambda ip: (ip != current, int(ipaddress.IPv4Address(ip))))
+    preferred = [ip for ip in ordered if ip in priority][:_SCAN_IDLE_LIMIT // 2]
+    fixed = set(preferred)
+    remainder = [ip for ip in ordered if ip not in fixed]
+    start = offset % len(remainder)
+    capacity = _SCAN_IDLE_LIMIT - len(preferred)
+    rotated = remainder[start:start + capacity]
+    if len(rotated) < capacity:
+        rotated += remainder[:capacity - len(rotated)]
+    return preferred + rotated, (start + capacity) % len(remainder)
 
 
 def normalize_ipv4(value):
@@ -515,7 +534,8 @@ def _uid(info):
     return '' if uid == 'D133CBS-UNKNOWN' else uid
 
 
-async def scan_network(targets, routes, port, priority, startup, cancel, emit, *, networks=None):
+async def scan_network(targets, routes, port, priority, startup, cancel, emit, *, networks=None,
+                       background=False):
     """核验通过就发布结果，补扫只用于手动扫描。"""
     loop = asyncio.get_running_loop()
     hints = {}
@@ -524,7 +544,8 @@ async def scan_network(targets, routes, port, priority, startup, cancel, emit, *
     udp_stop = threading.Event()
     failures = {}
     found_uids = {}
-    first_limit = _SCAN_STARTUP_LIMIT if startup else _SCAN_FIRST_LIMIT
+    first_limit = (_SCAN_STARTUP_LIMIT if startup else
+                   _SCAN_IDLE_CONCURRENCY if background else _SCAN_FIRST_LIMIT)
 
     def cache_hint(ip, info):
         with discovery_lock:
@@ -571,7 +592,7 @@ async def scan_network(targets, routes, port, priority, startup, cancel, emit, *
     with concurrent.futures.ThreadPoolExecutor(max_workers=_SCAN_THREAD_CAP + 1,
                                                thread_name_prefix='设备扫描') as pool:
         udp = loop.run_in_executor(
-            pool, udp_discover, targets, routes, networks or {}, priority, startup,
+            pool, udp_discover, targets, routes, networks or {}, priority, startup or background,
             lambda: cancel.is_set() or udp_stop.is_set(), cache_hint, verified,
         )
         try:
@@ -580,11 +601,11 @@ async def scan_network(targets, routes, port, priority, startup, cancel, emit, *
             with discovery_lock:
                 preferred = set(hints)
             ordered = sorted(targets, key=lambda ip: (ip not in preferred, ip not in priority))
-            label = '启动扫描' if startup else 'TCP 首轮'
+            label = '启动扫描' if startup else '空闲扫描' if background else 'TCP 首轮'
             emit('note', f'{label}并发上限 {first_limit}，共 {len(ordered)} 个地址。')
             await scan_pass(ordered, check, cancel, first_limit, record, pool)
 
-            if startup or cancel.is_set() or not failures:
+            if startup or background or cancel.is_set() or not failures:
                 return
             # 本轮失败项可能有迟到的端口提示，只在手动扫描的补扫前读取。
             try:
@@ -653,8 +674,15 @@ def install(gui):
         app.device_name_sync_running = False
         app.device_name_sync_after = None
         app.device_scan_running = False
+        app.device_scan_background = False
+        app.device_scan_after = None
+        app.device_manual_scan_pending = False
         app.device_startup_scan_started = False
+        app.device_idle_scan_scope = None
+        app.device_idle_scan_offset = 0
         app.device_rows_need_refresh = False
+        app.device_rows_refresh_after = None
+        app.device_rows_render_after = None
         app.device_online_ips = set()
         app.device_scan_queue = queue.PriorityQueue()
         app.device_scan_cancel = threading.Event()
@@ -679,16 +707,27 @@ def install(gui):
         values = [label for _, label in choices] or ['尚未添加设备']
         by_ip = dict(choices)
         app.device_label_to_ip = {label: ip for ip, label in choices}
+        def refresh_combo(combo, selected):
+            # 下拉选项不变时沿用原菜单，避免重复创建菜单项。
+            if getattr(combo, '_device_choice_values', None) != values:
+                combo.configure(values=values)
+                combo._device_choice_values = values
+            label = by_ip.get(selected, selected)
+            if combo.get() != label:
+                combo.set(label)
+
         if hasattr(app, 'device_combo'):
-            app.device_combo.configure(values=values)
             current = app.host_var.get().strip()
-            app.device_combo.set(by_ip.get(current, current))
+            combo = app.device_combo
+            # 自动扫描期间，保留此刻正在输入的地址。
+            editing = app.device_scan_background and app.root.focus_get() == combo._entry
+            if not editing:
+                refresh_combo(combo, current)
         for kind, combo in app.named_device_selectors.items():
-            combo.configure(values=values)
             target_vars = {'w78': 'w78_host_var', 'd133_usb': 'd133_proxy_host_var'}
             saved = getattr(app, target_vars.get(kind, ''), None)
             selected = saved.get().strip() if saved is not None else getattr(app, 'ota_selected_ip', app.host_var.get().strip())
-            combo.set(by_ip.get(selected, selected))
+            refresh_combo(combo, selected)
         if hasattr(app, 'ota_hosts_input'):
             refresh_ota_names(app)
         current = app.host_var.get().strip()
@@ -877,23 +916,32 @@ def install(gui):
         ctk.CTkLabel(page, text='已保存设备', font=app._font(18, 'bold')).grid(row=0,column=0,sticky='w',padx=4)
         app.device_rows = ctk.CTkFrame(page, fg_color='transparent')
         app.device_rows.grid(row=1, column=0, sticky='ew')
-        app._render_device_rows()
+        app.device_rows.grid_columnconfigure(0, weight=1)
+        app.device_address_row_items = {}
+        app.device_rows_need_refresh = True
 
     def render(app):
-        if app.device_save_after is not None:
-            app.root.after_cancel(app.device_save_after)
-            app.device_save_after = None
-            app._save_settings()
-        for widget in app.device_rows.winfo_children():
-            widget.destroy()
-        # 每行先呈现设备名称和地址，再排列编辑与操作按钮。
-        for index, (ip, label) in enumerate(labels(app)):
+        if app.active_page_key != 'devices':
+            app.device_rows_need_refresh = True
+            return
+        app.device_rows_need_refresh = False
+        if app.device_rows_render_after is not None:
+            app.root.after_cancel(app.device_rows_render_after)
+            app.device_rows_render_after = None
+        choices = labels(app)
+        rows = app.device_address_row_items
+        keep = {ip for ip, _label in choices}
+        for ip in rows.keys() - keep:
+            row, *_ = rows.pop(ip)
+            row.destroy()
+
+        def create(ip, text):
             row = ctk.CTkFrame(app.device_rows, fg_color=gui.COLORS['card'], corner_radius=10,
                                 border_width=1, border_color=gui.COLORS['border'])
-            row.pack(fill='x', pady=4)
             row.grid_columnconfigure(1, weight=1)
-            ctk.CTkLabel(row, text=(label[:24]+'…' if len(label)>25 else label), width=124, anchor='w', font=app._font(14, 'bold'),
-                         text_color=gui.COLORS['text']).grid(row=0, column=0, padx=12, pady=10)
+            title = ctk.CTkLabel(row, text=text, width=124, anchor='w', font=app._font(14, 'bold'),
+                                 text_color=gui.COLORS['text'])
+            title.grid(row=0, column=0, padx=12, pady=10)
             variable = tk.StringVar(master=app.root, value=app.device_name_drafts.get(ip, app.device_names.get(ip, '')))
             entry = ctk.CTkEntry(row, textvariable=variable, placeholder_text='设备名称', height=40,
                                  corner_radius=8, border_color=gui.COLORS['border'],
@@ -901,7 +949,11 @@ def install(gui):
                                  font=app._font(14))
             entry.grid(row=0, column=1, sticky='ew', padx=8, pady=8)
             def changed(*_, address=ip, var=variable):
-                app.device_name_drafts[address] = var.get()
+                value = var.get()
+                if value == app.device_names.get(address, ''):
+                    app.device_name_drafts.pop(address, None)
+                else:
+                    app.device_name_drafts[address] = value
             variable.trace_add('write', changed)
             ctk.CTkButton(row, text='选择', command=lambda address=ip: app._select_named_device(address),
                           width=55, height=38, corner_radius=8, fg_color=gui.COLORS['soft'],
@@ -920,6 +972,37 @@ def install(gui):
             ctk.CTkButton(row, text='删除', command=remove, width=68, height=38, corner_radius=8,
                           fg_color=gui.COLORS['error_bg'], hover_color='#FFD6D7',
                           text_color=gui.COLORS['error_text']).grid(row=0, column=4, padx=(3, 10))
+            return row, title, variable, None, text
+
+        planned = iter(enumerate(choices))
+
+        def render_chunk():
+            app.device_rows_render_after = None
+            if app.active_page_key != 'devices':
+                app.device_rows_need_refresh = True
+                return
+            # 分批补齐列表，并保留已有的输入框和选择焦点。
+            deadline = time.perf_counter() + 0.006
+            for _ in range(8):
+                current = next(planned, None)
+                if current is None:
+                    return
+                index, (ip, label) = current
+                text = label[:24] + '…' if len(label) > 25 else label
+                row, title, variable, old_index, old_text = rows.get(ip) or create(ip, text)
+                if text != old_text:
+                    title.configure(text=text)
+                name = app.device_names.get(ip, '')
+                if ip not in app.device_name_drafts and variable.get() != name:
+                    variable.set(name)
+                if index != old_index:
+                    row.grid(row=index, column=0, sticky='ew', pady=4)
+                rows[ip] = row, title, variable, index, text
+                if time.perf_counter() >= deadline:
+                    break
+            app.device_rows_render_after = app.root.after(12, render_chunk)
+
+        render_chunk()
 
     def add(app):
         raw_ip = app.device_ip_entry.get()
@@ -956,15 +1039,38 @@ def install(gui):
             app._set_status('添加失败')
             messagebox.showerror('添加设备失败', '本机设备列表未能完成保存：' + str(exc), parent=app.root)
 
-    def discover(app, *, startup=False):
-        if startup:
-            if app.device_startup_scan_started:
-                return
-            app.device_startup_scan_started = True
-        if app.device_scan_running or app.is_running:
+    def request_address_refresh(app):
+        if not hasattr(app, 'device_rows'):
+            return
+        app.device_rows_need_refresh = True
+        if (getattr(app, 'active_page_key', None) != 'devices' or app.is_running
+                or getattr(app, 'device_rows_refresh_after', None) is not None):
             return
 
+        def show_rows():
+            app.device_rows_refresh_after = None
+            if app.active_page_key == 'devices' and not app.is_running and app.device_rows_need_refresh:
+                app.device_rows_need_refresh = False
+                app._render_device_rows()
+
+        app.device_rows_refresh_after = app.root.after_idle(show_rows)
+
+    def discover(app, *, startup=False, background=False):
+        passive = startup or background
+        if getattr(app, 'close_pending', False) or app.is_running:
+            return False
+        if startup and app.device_startup_scan_started:
+            return False
+        if app.device_scan_running:
+            if not passive and getattr(app, 'device_scan_background', False):
+                # 手动请求接管下一个扫描轮次，先停止正在运行的自动轮次。
+                app.device_manual_scan_pending = True
+                app.device_scan_cancel.set()
+                app.device_scan_button.configure(state='disabled', text='正在寻找…')
+            return False
+
         scope = app.device_scan_ranges
+        configured = None
         try:
             try:
                 port = int(app.port_var.get())
@@ -972,26 +1078,34 @@ def install(gui):
                 port = 0
             if not 1 <= port <= 65535:
                 raise ValueError('请输入 1–65535 的 TCP 端口。')
-            configured = configured_targets(scope)
+            if not passive:
+                configured = configured_targets(scope)
         except ValueError as exc:
-            detail = str(exc)
-            if startup:
-                app._append_log('启动扫描未开始：' + detail)
+            if passive:
+                app._append_log('自动扫描未开始：' + str(exc))
             else:
-                messagebox.showerror('无法扫描设备', detail, parent=app.root)
-            return
+                messagebox.showerror('无法扫描设备', str(exc), parent=app.root)
+            return False
 
-        scan_name = '启动设备扫描' if startup else '扫描设备'
+        scan_name = '启动设备扫描' if startup else '空闲设备扫描' if background else '扫描设备'
+        if startup:
+            app.device_startup_scan_started = True
         app.device_scan_running = True
-        app.device_scan_history_id = app._history_start(scan_name)
+        app.device_scan_background = passive
+        app.device_manual_scan_pending = False
         app.device_scan_found = {}
-        app.device_online_ips.clear()
         cancel = app.device_scan_cancel
         cancel.clear()
-        app.device_scan_button.configure(state='disabled', text='正在寻找…')
-        app.stop_button.configure(state='normal', fg_color=gui.COLORS['error_text'],
-                                  hover_color='#991B1B', text_color='#FFFFFF')
-        app._set_status('正在启动扫描…' if startup else '正在扫描设备…')
+        if passive:
+            old_online = set(app.device_online_ips)
+            saved_directory = app.device_names.copy(), app.device_uids.copy()
+        else:
+            app.device_scan_history_id = app._history_start(scan_name)
+            app.device_online_ips.clear()
+            app.device_scan_button.configure(state='disabled', text='正在寻找…')
+            app.stop_button.configure(state='normal', fg_color=gui.COLORS['error_text'],
+                                      hover_color='#991B1B', text_color='#FFFFFF')
+            app._set_status('正在扫描设备…')
         app.device_scan_checked = 0
         app.device_scan_checked_ips = set()
         app.device_scan_protocol_ips = set()
@@ -1003,6 +1117,8 @@ def install(gui):
         current = app.host_var.get().strip()
         known = tuple(app.device_names)
         priority = set(known) | {current}
+        idle_offset = (getattr(app, 'device_idle_scan_offset', 0)
+                       if getattr(app, 'device_idle_scan_scope', None) == scope else 0)
 
         order = count()
 
@@ -1012,15 +1128,19 @@ def install(gui):
 
         def worker():
             failure = None
+            next_idle_offset = None
             try:
+                requested = configured_targets(scope) if passive else configured
                 interfaces = lan_interfaces(cancel)
                 if not cancel.is_set():
                     limit = _SCAN_STARTUP_LIMIT if startup else _SCAN_MAX_ADDRESSES
                     route_table = _lan_routes(interfaces)
-                    if configured:
-                        targets = sorted(configured, key=lambda ip: ip not in priority)[:limit]
+                    if requested:
+                        targets = sorted(requested, key=lambda ip: ip not in priority)[:limit]
                     else:
                         targets = discovery_targets(current, known, route_table, limit)
+                    if background and not startup:
+                        targets, next_idle_offset = idle_targets(targets, priority, current, idle_offset)
                     publish('range', len(targets))
                     names = [str(v.get('Description') or v.get('InterfaceIndex')) for v in interfaces]
                     publish('interfaces', names)
@@ -1029,7 +1149,7 @@ def install(gui):
                         networks = {(index, source): network
                                     for network, _metric, index, source, _gateway in route_table}
                         asyncio.run(scan_network(targets, routes, port, priority, startup, cancel,
-                                                 publish, networks=networks))
+                                                 publish, networks=networks, background=background))
             except Exception as exc:
                 failure = str(exc) or type(exc).__name__
             if cancel.is_set():
@@ -1037,21 +1157,24 @@ def install(gui):
             elif failure is not None:
                 publish('error', failure)
             else:
-                publish('done', None)
+                publish('done', next_idle_offset)
 
         threading.Thread(target=worker, name='设备扫描调度', daemon=True).start()
 
+        poll_interval = _SCAN_UI_BACKGROUND_MS if passive else _SCAN_UI_INTERVAL_MS
+
         def poll():
+            app.device_scan_after = None
             handled = False
             rows_dirty = False
-            next_poll_ms = _SCAN_UI_INTERVAL_MS
-            deadline = time.perf_counter() + 0.010
+            next_poll_ms = poll_interval
+            deadline = time.perf_counter() + (0.004 if passive else 0.010)
             found_messages = []
             terminal = None
             for index in range(_SCAN_UI_BATCH):
                 # 大范围扫描的结果逐批消费，给界面线程保留处理操作的时间。
                 if index and time.perf_counter() >= deadline:
-                    next_poll_ms = 10
+                    next_poll_ms = 25 if passive else 10
                     break
                 try:
                     _rank, _seq, kind, value = app.device_scan_queue.get_nowait()
@@ -1073,28 +1196,32 @@ def install(gui):
                 elif kind == 'retry_checked':
                     app.device_scan_retry_checked += 1
                 elif kind == 'found':
+                    if passive and cancel.is_set():
+                        continue
                     ip, info = value
                     app.device_scan_checked_ips.add(ip)
                     app.device_scan_protocol_ips.add(ip)
                     app.device_scan_found[ip] = info
+                    new_visible = ip not in app.device_online_ips or ip not in app.discovered_devices
                     app.device_online_ips.add(ip)
                     app.discovered_devices.add(ip)
-                    accept_info(app, ip, info, refresh=False)
-                    rows_dirty = True
-                    name = str(info.get('device_name') or '').strip() or '未命名'
-                    found_messages.append(f'发现开发板：{name} | {ip}')
+                    changed = accept_info(app, ip, info, refresh=False)
+                    if not passive or new_visible or changed:
+                        rows_dirty = True
+                        name = str(info.get('device_name') or '').strip() or '未命名'
+                        found_messages.append(f'发现开发板：{name} | {ip}')
                 elif kind in ('first_failed', 'failed'):
                     ip, stage, error, protocol = value
                     app.device_scan_checked_ips.add(ip)
                     if protocol:
                         app.device_scan_protocol_ips.add(ip)
-                    if ip in priority:
+                    if not passive and ip in priority:
                         app._append_log(f'[{ip}] {stage}：{error}')
                 else:
                     terminal = kind, value
                     break
             else:
-                next_poll_ms = 10
+                next_poll_ms = 25 if passive else 10
 
             if found_messages:
                 app._append_log('\n'.join(found_messages))
@@ -1102,14 +1229,28 @@ def install(gui):
             app.device_scan_reachable = len(app.device_scan_protocol_ips)
             if terminal:
                 kind, value = terminal
+                if passive and kind == 'done' and cancel.is_set():
+                    kind = 'cancelled'
                 app.device_scan_running = False
-                app.device_scan_button.configure(state='disabled' if app.is_running else 'normal', text='扫描设备')
-                results = {'done': '已结束', 'cancelled': '已停止', 'error': '失败'}
-                app._history_finish(app.device_scan_history_id, results[kind])
+                manual_pending = app.device_manual_scan_pending
+                app.device_manual_scan_pending = False
+                if not passive or manual_pending:
+                    app.device_scan_button.configure(
+                        state='disabled' if app.is_running else 'normal', text='扫描设备')
                 count = len(app.device_scan_found)
                 if kind == 'done':
-                    app.discovered_devices = set(app.device_scan_found)
-                    history = len(set(app.device_names) - set(app.device_scan_found))
+                    if passive:
+                        if value is not None and app.device_scan_ranges == scope:
+                            app.device_idle_scan_scope = scope
+                            app.device_idle_scan_offset = value
+                        # 只更新本轮实际探测过的地址，未纳入本轮范围的在线设备保留。
+                        offline = (old_online & app.device_scan_checked_ips) - app.device_scan_found.keys()
+                        app.device_online_ips.difference_update(offline)
+                        app.discovered_devices.difference_update(offline)
+                        rows_dirty |= bool(offline)
+                    else:
+                        app.discovered_devices = set(app.device_scan_found)
+                    history = len(set(app.device_names) - app.device_online_ips)
                     message = (f'{scan_name}完成：已检查 {app.device_scan_checked}/{app.device_scan_total} 个地址，'
                                f'确认在线 {count} 台，历史记录未确认 {history} 台。')
                     status = f'发现 {count} 台开发板' if count else '未发现开发板'
@@ -1118,36 +1259,56 @@ def install(gui):
                 else:
                     message, status = '扫描失败：' + str(value), '扫描失败'
                 app._append_log(message)
-                if not app.is_running:
-                    app.stop_button.configure(state='disabled', fg_color=gui.COLORS['error_bg'],
-                                              hover_color='#FECACA', text_color=gui.COLORS['error_text'])
-                    app._set_status(status)
-                if hasattr(app, 'device_add_status_var'):
-                    app.device_add_status_var.set(message)
-                if app.device_scan_found:
-                    app._save_settings()
-                app._refresh_device_choices()
-                if hasattr(app, 'device_rows'):
-                    if getattr(app, 'active_page_key', 'devices') == 'devices':
-                        app._render_device_rows()
-                    else:
-                        app.device_rows_need_refresh = True
+                if passive:
+                    if saved_directory != (app.device_names, app.device_uids):
+                        def save_directory():
+                            app.device_save_after = None
+                            app._save_settings()
+
+                        if getattr(app, 'device_save_after', None) is None:
+                            app.device_save_after = app.root.after_idle(save_directory)
+                    if rows_dirty and not app.is_running:
+                        app._refresh_device_choices()
+                        request_address_refresh(app)
+                else:
+                    results = {'done': '已结束', 'cancelled': '已停止', 'error': '失败'}
+                    app._history_finish(app.device_scan_history_id, results[kind])
+                    if not app.is_running:
+                        app.stop_button.configure(state='disabled', fg_color=gui.COLORS['error_bg'],
+                                                  hover_color='#FECACA', text_color=gui.COLORS['error_text'])
+                        app._set_status(status)
+                    if hasattr(app, 'device_add_status_var'):
+                        app.device_add_status_var.set(message)
+                    if app.device_scan_found:
+                        app._save_settings()
+                    app._refresh_device_choices()
+                    if hasattr(app, 'device_rows'):
+                        if getattr(app, 'active_page_key', 'devices') == 'devices':
+                            app._render_device_rows()
+                        else:
+                            app.device_rows_need_refresh = True
+                app.device_scan_background = False
+                if manual_pending and not app.is_running:
+                    discover(app)
                 return
 
-            if rows_dirty:
+            if rows_dirty and (not passive or not app.is_running):
                 # 本帧合并新增设备，实时刷新总览和下拉列表。
                 app._refresh_device_choices()
-                if hasattr(app, 'device_rows'):
+                if passive:
+                    request_address_refresh(app)
+                elif hasattr(app, 'device_rows'):
                     app.device_rows_need_refresh = True
-            if handled:
+            if handled and not passive:
                 if app.device_scan_phase == 2:
                     progress = f'补扫 {app.device_scan_retry_checked}/{app.device_scan_retry_total}'
                 else:
                     progress = f'扫描 {app.device_scan_checked}/{app.device_scan_total}'
                 app.device_scan_button.configure(text=progress)
-            app.root.after(next_poll_ms, poll)
+            app.device_scan_after = app.root.after(next_poll_ms, poll)
 
-        app.root.after(_SCAN_UI_INTERVAL_MS, poll)
+        app.device_scan_after = app.root.after(poll_interval, poll)
+        return True
 
     def cancel_discovery(app):
         # 套接字由各扫描线程释放，界面只发送停止信号。
@@ -1156,17 +1317,20 @@ def install(gui):
     def show_page(app, page):
         original_show_page(app, page)
         if page == 'devices' and app.device_rows_need_refresh:
-            app.device_rows_need_refresh = False
-            app._render_device_rows()
+            request_address_refresh(app)
 
     def accept_info(app, ip, info, refresh=True):
+        changed = False
         if isinstance(info, dict) and ip:
             if not hasattr(app, 'overview_snapshots'):
                 app.overview_snapshots = {}
-            app.overview_snapshots[ip] = {key: info.get(key) for key in ('board', 'version')}
+            snapshot = {key: info.get(key) for key in ('board', 'version')}
+            changed = app.overview_snapshots.get(ip) != snapshot
+            if changed:
+                app.overview_snapshots[ip] = snapshot
 
         if 'device_name' not in info:
-            return
+            return changed
         uid = _uid(info)
         name = truncate_name(info.get('device_name') or '')
         if uid:
@@ -1175,9 +1339,14 @@ def install(gui):
                     app.device_names.pop(previous, None)
                     app.discovered_device_names.pop(previous, None)
                     app.discovered_devices.discard(previous)
+                    app.device_online_ips.discard(previous)
                     app.device_uids.pop(previous, None)
                     app.device_name_dirty.pop(previous, None)
+                    changed = True
+            changed |= app.device_uids.get(ip) != uid
             app.device_uids[ip] = uid
+        changed |= (app.device_names.get(ip) != name or app.discovered_device_names.get(ip) != name
+                    or ip not in app.device_online_ips or ip not in app.discovered_devices)
         app.device_online_ips.add(ip)
         app.device_names[ip] = name
         app.discovered_device_names[ip] = name
@@ -1185,6 +1354,7 @@ def install(gui):
         if refresh:
             app._save_settings()
             app._refresh_device_choices()
+        return changed
 
     def render_info(app, body):
         original_render_info(app, body)
@@ -1214,6 +1384,8 @@ def install(gui):
         app._save_settings()
         action = f'发送设备名称“{name}”' if name else '清除开发板名称'
         app._append_log(f'[{ip}] 已提交{action}，正在等待发送。')
+        if app.device_scan_running and app.device_scan_background:
+            cancel_discovery(app)
         app._set_status('名称同步等待中' if (app.is_running or app.device_scan_running)
                         else '正在发送设备名称…')
         pump_sync(app)
@@ -1337,6 +1509,15 @@ def install(gui):
 
     def close(app):
         cancel_discovery(app)
+        app.device_manual_scan_pending = False
+        for pending in ('device_scan_after', 'device_rows_refresh_after', 'device_rows_render_after'):
+            callback = getattr(app, pending, None)
+            if callback is not None:
+                try:
+                    app.root.after_cancel(callback)
+                except tk.TclError:
+                    pass
+                setattr(app, pending, None)
         if app.device_name_sync_after is not None:
             try:
                 app.root.after_cancel(app.device_name_sync_after)

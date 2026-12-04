@@ -1,5 +1,6 @@
 """只读连接恢复与旧 App 包入口的定向验证，不接触开发板。"""
 from contextlib import ExitStack, contextmanager
+import asyncio
 from types import SimpleNamespace
 import queue
 import threading
@@ -55,13 +56,15 @@ class EventPumpPerformance(unittest.TestCase):
         def tick(key):
             counts[key] += 1
 
-        app.root = SimpleNamespace(after=lambda ms, cb: scheduled.append((ms, cb)))
+        app.root = SimpleNamespace(after=lambda ms, cb: scheduled.append((ms, cb)),
+                                   after_idle=lambda cb: scheduled.append((0, cb)))
         app.port_var = SimpleNamespace(get=lambda: '5000')
         app.host_var = SimpleNamespace(get=lambda: '192.168.1.100')
         app.device_scan_button = SimpleNamespace(configure=lambda **kw: button_updates.append(kw))
         app.stop_button = SimpleNamespace(configure=lambda **_: None)
         app.device_scan_ranges = '192.168.1.1-192.168.1.10'
         app.device_scan_running = app.is_running = False
+        app.device_scan_background = False
         app.device_startup_scan_started = False
         app.device_scan_queue = queue.PriorityQueue()
         app.device_scan_cancel = threading.Event()
@@ -127,6 +130,89 @@ class EventPumpPerformance(unittest.TestCase):
         self.assertEqual(len(set(targets)), 2048)
         self.assertEqual(targets[0], '10.0.10.99')
         self.assertFalse(app.device_scan_running)
+
+    def test_idle_scan_preserves_online_devices_until_checks_and_keeps_controls(self):
+        app, counts, scheduled, button_updates = self.scan_app()
+        outside, expired, found = '192.168.2.2', '192.168.1.3', '192.168.1.5'
+        app.device_online_ips.update((outside, expired))
+        app._set_status = Mock()
+        app.stop_button = Mock()
+        pending = []
+
+        async def scan(_targets, _routes, _port, _priority, _startup, _cancel, publish, **options):
+            self.assertTrue(options['background'])
+            publish('found', (found, {'device_name': '新设备', 'uid': 'TEST-5'}))
+            scheduled.pop(0)[1]()
+            self.assertEqual(app.device_online_ips, {outside, expired, found})
+            self.assertEqual(counts['refresh'], 1)
+            publish('first_failed', (expired, 'TCP', '连接超时', False))
+
+        with patch.object(device_directory, 'lan_interfaces', return_value=[]), \
+                patch.object(device_directory, 'scan_network', side_effect=scan), \
+                patch.object(device_directory.threading, 'Thread',
+                             side_effect=lambda target, **_: SimpleNamespace(start=lambda: pending.append(target))):
+            self.assertTrue(app._discover_devices(background=True))
+            self.assertEqual(app.device_online_ips, {outside, expired})
+            self.assertTrue(app.device_scan_background)
+            pending.pop(0)()
+            while scheduled:
+                scheduled.pop(0)[1]()
+
+        self.assertFalse(app.device_scan_running)
+        self.assertFalse(app.device_scan_background)
+        self.assertEqual(app.device_online_ips, {outside, found})
+        self.assertEqual(counts['save'], 1)
+        self.assertEqual(button_updates, [])
+        app._set_status.assert_not_called()
+        app.stop_button.configure.assert_not_called()
+
+    def test_idle_scan_can_be_preempted_by_manual_scan(self):
+        app, _, scheduled, _ = self.scan_app()
+        pending = []
+        network = AsyncMock()
+        with patch.object(device_directory, 'lan_interfaces', return_value=[]), \
+                patch.object(device_directory, 'scan_network', network), \
+                patch.object(device_directory.threading, 'Thread',
+                             side_effect=lambda target, **_: SimpleNamespace(start=lambda: pending.append(target))):
+            self.assertTrue(app._discover_devices(background=True))
+            self.assertFalse(app._discover_devices())
+            self.assertTrue(app.device_scan_cancel.is_set())
+            self.assertEqual(len(pending), 1)
+            pending.pop(0)()
+            scheduled.pop(0)[1]()
+            self.assertFalse(app.device_scan_background)
+            self.assertTrue(app.device_scan_running)
+            self.assertFalse(app.device_scan_cancel.is_set())
+            self.assertEqual(len(pending), 1)
+            pending.pop(0)()
+            scheduled.pop(0)[1]()
+        network.assert_awaited_once()
+        self.assertFalse(network.await_args.kwargs['background'])
+        self.assertFalse(app.device_scan_running)
+
+    def test_idle_rotates_over_full_configured_scope(self):
+        candidates = device_directory.configured_targets('192.168.0.0/20')
+        known = {'192.168.15.250'}
+        current = '192.168.15.251'
+        first, offset = device_directory.idle_targets(candidates, {*known, current}, current, 0)
+        second, _ = device_directory.idle_targets(candidates, {*known, current}, current, offset)
+        self.assertEqual(len(first), 2048)
+        self.assertEqual(len(second), 2048)
+        self.assertEqual(first[0], current)
+        self.assertIn(current, second)
+        self.assertEqual(set(first) | set(second), set(candidates))
+
+    def test_idle_scan_caps_tcp_concurrency_without_retry(self):
+        def first_pass(addresses, probe, cancel, limit, report, pool):
+            report(('failed', (addresses[0], 'TCP', '连接超时', False)))
+
+        with patch.object(device_directory, 'scan_pass', new=AsyncMock(side_effect=first_pass)) as scan, \
+                patch.object(device_directory, 'udp_discover'):
+            asyncio.run(device_directory.scan_network(
+                ['192.168.1.1'], {'192.168.1.1': None}, 5000, set(), False, threading.Event(),
+                lambda *_: None, background=True))
+        scan.assert_awaited_once()
+        self.assertEqual(scan.await_args.args[3], 128)
 
 
 class GuiConnectionPolicy(unittest.TestCase):
