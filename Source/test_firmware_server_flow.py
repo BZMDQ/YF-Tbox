@@ -48,6 +48,8 @@ class FirmwareServerFlowTests(unittest.TestCase):
 
     def test_scanner_keeps_exact_code_and_jumps_to_wireless_burn(self):
         app = self.app
+        # 首页首次扫码时，无线烧录页还没构建。
+        app.w78_progress = None
         app.server_scan_var.get.return_value = '000w78-X1'
         item = SimpleNamespace(name='面板.hex', target='w78')
         firmware = SimpleNamespace(kind='w78', path=Path(item.name))

@@ -3582,7 +3582,7 @@ class LocalTcpApp:
         self.wireless_file_detail_var.set('.hex / .cpio / .d133cfg')
         self.wireless_target_label_var.set('')
         self.w78_progress_text_var.set('等待选择文件')
-        if hasattr(self, 'w78_progress'):
+        if self.w78_progress is not None:
             self.w78_progress.set(0)
             self.w78_percent_var.set('0%')
             self._paint_wireless_stages(self.w78_stage_labels, -1)

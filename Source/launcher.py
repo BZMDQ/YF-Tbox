@@ -80,6 +80,9 @@ def main() -> None:
                 assert 'App' not in app.browse_button.cget('text')
                 assert not hasattr(app, '_upload_app')
                 # 通过实际选档控件验证自动识别，不发起任何烧录或网络请求。
+                # 首次从总览扫码时，无线页还未初始化，也要能清除旧选档状态。
+                assert app.w78_progress is None
+                app._clear_wireless_file()
                 app._show_page('w78')
                 assert 'd133_usb' not in app.nav_buttons and 'd133_usb' not in app.page_builders
                 assert not any(hasattr(app, name) for name in (
